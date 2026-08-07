@@ -1,0 +1,16 @@
+{
+  "coreFamily": [
+    "Primary User",
+    "Partner",
+    "Child A",
+    "Child B"
+  ],
+  "extendedFamily": [
+    "Relative A",
+    "Relative B"
+  ],
+  "friends": [
+    "Friend A",
+    "Friend B"
+  ]
+}

@@ -1,0 +1,67 @@
+[
+  {
+    "planId": "trip:fixture-roadtrip",
+    "kind": "trip",
+    "proposedAlbumName": "AI draft - Road trip - fixture",
+    "eventId": "fixture-roadtrip",
+    "participantType": "individual",
+    "tripType": "roadtrip",
+    "month": null,
+    "windowStart": "2025-07-01T00:00:00+00:00",
+    "windowEnd": "2025-07-04T00:00:00+00:00",
+    "candidateCount": 12,
+    "candidateAssetIds": [
+      "t-arrive-blur",
+      "t-arrive-best",
+      "t-arrive-copy",
+      "t-family-closed",
+      "t-family-best",
+      "t-day2-museum",
+      "t-day2-evening",
+      "t-day2-corrupt",
+      "t-day3-only",
+      "shared-landmark",
+      "t-live-photo",
+      "t-live-video"
+    ]
+  },
+  {
+    "planId": "month:2025-07",
+    "kind": "monthly-family",
+    "proposedAlbumName": "AI draft - Family - 2025-07",
+    "eventId": null,
+    "participantType": "family",
+    "tripType": null,
+    "month": "2025-07",
+    "windowStart": "2025-07-01",
+    "windowEnd": null,
+    "candidateCount": 12,
+    "carriedCandidateCount": 1,
+    "sourceMonths": [
+      "2025-06",
+      "2025-07"
+    ],
+    "sourceDays": [
+      "2025-06-29",
+      "2025-07-03",
+      "2025-07-05",
+      "2025-07-12",
+      "2025-07-21",
+      "2025-07-28"
+    ],
+    "candidateAssetIds": [
+      "shared-landmark",
+      "m-burst-01",
+      "m-burst-02",
+      "m-burst-03",
+      "m-burst-04",
+      "m-burst-05",
+      "m-burst-best",
+      "m-week2-family",
+      "m-corrupt-only",
+      "m-portrait",
+      "m-panorama",
+      "m-carry-june"
+    ]
+  }
+]

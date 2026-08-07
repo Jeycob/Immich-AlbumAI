@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Parse PowerShell sources
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem -Recurse -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName,
+              [ref]$tokens,
+              [ref]$errors
+            ) > $null
+            foreach ($error in $errors) {
+              Write-Error "$($_.FullName):$($error.Extent.StartLineNumber): $($error.Message)"
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Compile the Python curator
+        run: python -m py_compile src/quality-curator/curate.py
+
+      - name: Run event-engine tests
+        shell: pwsh
+        run: |
+          ./tests/event-engine/Test-EventWindowIsolation.ps1
+          ./tests/event-engine/Test-GpsFilenameInvariance.ps1
+          ./tests/event-engine/Test-GpsRouteAssessment.ps1
+          ./tests/event-engine/Test-ParticipantInference.ps1
+
+      - name: Run visual-curation contract tests
+        shell: pwsh
+        run: ./tests/visual-curation/Test-VisualCurationContract.ps1

@@ -1,0 +1,66 @@
+{
+  "home": {
+    "countries": [
+      "Home Country"
+    ],
+    "cityExceptions": [
+      {
+        "country": "Secondary Home Country",
+        "cities": [
+          "Secondary Home City"
+        ]
+      }
+    ],
+    "radiusKm": 12
+  },
+  "trips": {
+    "minimumGpsAssets": 3,
+    "minimumSpanHours": 2,
+    "homeSessionGapMinutes": 90,
+    "minimumBoundaryGapHours": 12,
+    "minimumTravelBufferHours": 1,
+    "confirmedHomeSpanHours": 4,
+    "hardSplitGapHours": 168,
+    "participantLinkMinutes": 90,
+    "participantMomentGapMinutes": 30,
+    "participantRouteSupportMinutes": 360,
+    "participantRouteSupportDistanceKm": 100,
+    "participantActiveSourceMinimumCaptureGroups": 3,
+    "participantActiveSourceMinimumSessions": 2,
+    "gpsOutliers": {
+      "enabled": true,
+      "localWindowHours": 30,
+      "localRadiusKm": 100,
+      "dominantWindowHours": 30,
+      "dominantRadiusKm": 200,
+      "minimumDominantMoments": 3,
+      "minimumIndependentMomentMinutes": 15,
+      "minimumCoherentSpanMinutes": 45,
+      "minimumTeleportDistanceKm": 500,
+      "spikeWindowHours": 30,
+      "minimumExcessDetourKm": 1200,
+      "minimumDetourRatio": 3,
+      "maximumCoherentContextDistanceKm": 500,
+      "impossibleSpeedKmh": 1200
+    },
+    "foreignDayTripMaximumHours": 36,
+    "returnHomeGpsAssets": 2,
+    "returnConfirmationHours": 6,
+    "returnConfirmationWindowHours": 48,
+    "maximumConfirmedReturnGapHours": 168,
+    "eventLeadHours": 6,
+    "eventTailHours": 24
+  },
+  "albums": {
+    "suppressMonthlyForFamilyForeignTrip": true,
+    "suppressMonthlyMinimumParticipantConfidence": "high",
+    "suppressMonthlyTripTypes": [
+      "vacation",
+      "roadtrip"
+    ],
+    "suppressMonthlyDayTrips": false,
+    "createAlbumForDayTrips": false,
+    "carrySuppressedMonthlyCandidatesForward": true,
+    "minimumMonthlyAssets": 15
+  }
+}

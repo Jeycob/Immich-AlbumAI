@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "immich-quality-curator-config/v1",
+  "previewSize": "preview",
+  "editedPreview": true,
+  "models": [
+    "musiq-spaq",
+    "musiq-ava"
+  ],
+  "weights": {
+    "musiq-spaq": 0.50,
+    "musiq-ava": 0.25,
+    "sharpness": 0.10,
+    "exposure": 0.07,
+    "resolution": 0.05,
+    "people": 0.03
+  },
+  "selection": {
+    "trip": {
+      "minimum": 24,
+      "maximum": 120,
+      "perSourceDay": 8
+    },
+    "monthly-family": {
+      "minimum": 24,
+      "maximum": 80,
+      "perSourceDay": 3
+    },
+    "maximumPerBurst": 1,
+    "diversityPenalty": 0.18,
+    "favoriteBonus": 0.20,
+    "videoBonus": 0.04
+  },
+  "burst": {
+    "maximumGapSeconds": 90,
+    "maximumSpanSeconds": 180,
+    "maximumPHashDistance": 12
+  },
+  "network": {
+    "pageSize": 1000,
+    "downloadWorkers": 8,
+    "timeoutSeconds": 120,
+    "maximumPreviewBytes": 52428800
+  }
+}
