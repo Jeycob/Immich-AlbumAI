@@ -1040,7 +1040,7 @@ function Get-GpsRouteAssessmentLegacy {
 #   ambiguous - a physically possible but uncorroborated A -> X -> A/B dogleg
 #
 # Both non-keep states are excluded from route geometry only.  The underlying
-# Immich assets remain untouched and are still available to album selection.
+# Immich assets remain untouched and are still available to album planning.
 function Get-GpsRouteAssessment {
   param(
     [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$GpsAssets,

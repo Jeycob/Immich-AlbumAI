@@ -35,7 +35,7 @@
     "month": "2025-07",
     "windowStart": "2025-07-01",
     "windowEnd": null,
-    "candidateCount": 12,
+    "candidateCount": 11,
     "carriedCandidateCount": 1,
     "sourceMonths": [
       "2025-06",
@@ -50,7 +50,6 @@
       "2025-07-28"
     ],
     "candidateAssetIds": [
-      "shared-landmark",
       "m-burst-01",
       "m-burst-02",
       "m-burst-03",

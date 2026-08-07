@@ -1,12 +1,14 @@
 # Immich AlbumAI
 
-Immich AlbumAI discovers trip and monthly-family album candidates, scores their previews locally, and produces reviewable album drafts. It does **not** create albums, change assets, or write anything to Immich.
+Immich AlbumAI discovers trip and monthly-family album candidates, records authoritative album membership, and scores previews locally to produce optional cover, highlight, and future-memory recommendations. It does **not** create albums, change assets, or write anything to Immich.
+
+Every trip album contains the complete authoritative trip candidate set. Quality scores, visual clusters, burst logic, preview failures, quotas, and recommendation eligibility never add or remove album members. They affect advisory recommendations only.
 
 The workflow has three stages:
 
 1. detect candidate trips from Immich metadata;
 2. build trip and monthly-family candidate plans;
-3. rank and deduplicate preview images in a local Docker container.
+3. rank previews and group similar images in a local Docker container for advisory recommendations.
 
 The output is an HTML review report plus JSON, JSONL, and CSV evidence. There is currently no apply command.
 
@@ -34,7 +36,7 @@ Set-Location .\Immich-AlbumAI
 pwsh -NoProfile -File .\scripts\Build-QualityCurator.ps1
 ```
 
-The default image tag is `immich-albumai-curator:0.1.0`. Override it consistently when building and running:
+The default image tag is `immich-albumai-curator:0.2.0`. Override it consistently when building and running:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Build-QualityCurator.ps1 `
@@ -113,7 +115,17 @@ Create `$workspace\family-groups.json` with Immich person names that define the 
 
 Person names are used only for local candidate and coverage logic, but they appear in local diagnostics and score exports.
 
-Quality scoring is configured in [`config/quality-curator.json`](config/quality-curator.json). Its model weights, selection limits, burst thresholds, download concurrency, preview size, and timeouts are part of the run evidence. Copy it to a private workspace and pass `-ConfigPath` if you need a custom policy.
+Quality scoring is configured in [`config/quality-curator.json`](config/quality-curator.json). Its model weights, advisory recommendation limits, burst thresholds, download concurrency, preview size, and timeouts are part of the run evidence. Copy it to a private workspace and pass `-ConfigPath` if you need a custom policy. None of these settings can change album membership.
+
+## Version 2 artifact model
+
+The version 2 contract separates authoritative membership from optional visual recommendations:
+
+- The planner writes bare plans to `album-plan.json`, including explicit `albumMembership`. The recommendation runner normalizes the requested plans into `immich-ai-album-candidates/v2`; a trip uses `all-trip-candidates`, and a monthly-family plan uses `all-planner-candidates`.
+- `immich-quality-curator-config/v2` controls scoring and recommendation quotas only.
+- `immich-ai-album-recommendations/v2` records advisory cover, highlight, and future-memory candidates. It declares `advisoryOnly: true` and `affectsAlbumMembership: false`.
+
+For a trip plan, `albumMembership.assetIds` is the complete authoritative trip candidate set. Its count and SHA-256 hash are validated independently from recommendation output. See [`docs/curation-contract.md`](docs/curation-contract.md) for the normative schemas and future approval/apply rules.
 
 ## Run
 
@@ -137,9 +149,9 @@ pwsh -NoProfile -File .\scripts\New-ImmichAlbumPlan.ps1 `
 
 The command writes `album-plan.json` and `album-plan.csv`. The current month is excluded by default because it is incomplete; add `-IncludeCurrentMonth` only when that is intentional.
 
-Inspect these files before starting quality scoring. Album names are proposals, and candidate membership is not approval.
+Inspect these files before starting quality scoring. Album names and membership plans still require human approval, but quality scoring cannot narrow a trip membership plan.
 
-### 3. Score and curate selected plans
+### 3. Generate advisory recommendations
 
 Build the image first, then run one or more explicit plan IDs:
 
@@ -150,7 +162,7 @@ pwsh -NoProfile -File .\scripts\Invoke-QualityCuration.ps1 `
   -Device cuda
 ```
 
-To curate every plan:
+To analyze every plan:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Invoke-QualityCuration.ps1 `
@@ -169,11 +181,11 @@ Each completed run is stored under:
 <workspace>/quality-runs/<run-id>/
 ```
 
-Open `index.html` to review selected and rejected previews. Other artifacts include:
+Open `index.html` to review ranked recommendations and their evidence. Recommended and non-recommended assets remain album members. Other artifacts include:
 
-- `album-candidates.json`: normalized, hashed candidate manifest;
-- `album-curation.json`: draft album selections and safety metadata;
-- `album-curation-evidence.jsonl`: per-asset evidence and reason codes;
+- `album-candidates.json`: normalized, hashed membership manifest;
+- `album-recommendations.json`: advisory cover, highlight, and future-memory suggestions;
+- `album-recommendation-evidence.jsonl`: per-asset scores, clusters, recommendation roles, and reason codes;
 - `asset-scores.csv`: human-readable scores and diagnostics;
 - `run-summary.json`: compact run totals.
 
@@ -187,7 +199,7 @@ Run the visual-curation contract and its negative controls:
 pwsh -NoProfile -File .\tests\visual-curation\Test-VisualCurationContract.ps1
 ```
 
-That command validates the synthetic golden result without contacting Immich. It checks complete candidate auditing, burst compression, story and day coverage, hard rejects, cross-plan ownership, and zero API writes.
+That command validates the synthetic golden result without contacting Immich. The version 2 contract checks that every trip membership set equals its complete candidate set, that scoring changes cannot change membership hashes, that advisory recommendations are valid membership subsets, and that no API writes occur. Burst compression and hard quality failures apply only to recommendations.
 
 Run the event-engine regression scripts separately:
 
@@ -206,7 +218,7 @@ The shipped code has no Immich apply implementation.
 - `curate.py` calls only `POST /search/metadata` and `GET /assets/{id}/thumbnail`.
 - The curator has no create, update, delete, trash, move, upload, album-membership, or original-file endpoint.
 - The PowerShell generators and curator expose no `-Apply` switch.
-- Curator artifacts record `immichMutationsPerformed: false`, `originalsChanged: false`, and `applySupported: false`.
+- Recommendation artifacts record `immichMutationsPerformed: false`, `originalsChanged: false`, `applySupported: false`, `advisoryOnly: true`, and `affectsAlbumMembership: false`.
 - Run directories are finalized by atomic rename and are not overwritten.
 
 `POST` does not always mean mutation: Immich's metadata search uses `POST` for a query body. It does not change server state.
@@ -221,7 +233,7 @@ Treat the workspace as sensitive. It can contain:
 
 - thumbnail images and edited previews;
 - original filenames, capture times, locations, and recognized-person names;
-- asset IDs, album proposals, model scores, and selection decisions;
+- asset IDs, album proposals, model scores, and recommendation decisions;
 - hashes and diagnostics that reveal library structure.
 
 Protect the workspace with appropriate filesystem permissions, disk encryption, backup rules, and retention. Delete it only after confirming the exact path and deciding that the reports and cached previews are no longer needed. Model weights live in a separate Docker volume and do not contain your photos.
@@ -262,9 +274,9 @@ Run IDs are immutable. Choose a new `-RunId` or omit it to generate one automati
 
 ### Results look wrong
 
-Review `asset-scores.csv`, the HTML report, and reason codes. The curator scores Immich previews, not originals. A single video thumbnail cannot represent motion or audio, and technical IQA scores do not reliably detect closed eyes, poor expressions, emotional value, or intentional low-light aesthetics. Adjust policy only after reviewing several representative plans.
+Review `asset-scores.csv`, the HTML report, and reason codes. The curator scores Immich previews, not originals. A single video thumbnail cannot represent motion or audio, and technical IQA scores do not reliably detect closed eyes, poor expressions, emotional value, or intentional low-light aesthetics. These limitations affect only optional recommendations; they never remove an asset from an album membership plan. Adjust policy only after reviewing several representative plans.
 
 ## Design documents
 
 - [`docs/architecture.md`](docs/architecture.md) describes components, data flow, trust boundaries, and failure behavior.
-- [`docs/curation-contract.md`](docs/curation-contract.md) defines the proposed versioned candidate, curation, approval, and future non-destructive apply artifacts.
+- [`docs/curation-contract.md`](docs/curation-contract.md) defines the version 2 candidate, recommendation, approval, and future non-destructive apply artifacts.

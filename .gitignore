@@ -23,6 +23,8 @@ id_*
 **/album-candidates.json
 **/album-curation.json
 **/album-curation-evidence.jsonl
+**/album-recommendations.json
+**/album-recommendation-evidence.jsonl
 **/album-approval.json
 **/album-apply-state.json
 **/album-apply-journal.jsonl

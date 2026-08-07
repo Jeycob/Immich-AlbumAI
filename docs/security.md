@@ -8,6 +8,8 @@ The detector, planner, and quality curator are read-only clients. They may searc
 
 Review generated plans and reports as untrusted suggestions. Do not build an automatic deletion workflow on top of quality scores or duplicate detection.
 
+Quality scores, duplicate clusters, burst rules, preview failures, quotas, and recommendation eligibility never determine album membership or deletion; they are advisory only for optional highlights, future memories, and cover suggestions.
+
 ## API credentials
 
 - Create a dedicated Immich API key with the minimum permissions available for the required read operations.

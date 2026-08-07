@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "immich-quality-curator-config/v1",
+  "schemaVersion": "immich-quality-curator-config/v2",
   "previewSize": "preview",
   "editedPreview": true,
   "models": [
@@ -14,7 +14,7 @@
     "resolution": 0.05,
     "people": 0.03
   },
-  "selection": {
+  "highlights": {
     "trip": {
       "minimum": 24,
       "maximum": 120,

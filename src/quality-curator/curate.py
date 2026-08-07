@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Read-only visual curator for Immich album candidate plans.
+"""Read-only quality recommendation generator for Immich album plans.
 
 The program intentionally implements only two API operations:
 
 * POST /search/metadata (a read-only search)
 * GET  /assets/{id}/thumbnail
 
-It cannot create albums or mutate assets. Its outputs are immutable local draft
-artifacts intended for human review.
+It cannot create albums or mutate assets. Every authoritative candidate remains
+an album member. Quality scores only produce optional highlight suggestions for
+future memories or album-cover review.
 """
 
 from __future__ import annotations
@@ -42,10 +43,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
-VERSION = "0.1.0"
-CANDIDATE_SCHEMA = "immich-ai-album-candidates/v1"
-CURATION_SCHEMA = "immich-ai-album-curation/v1"
-CONFIG_SCHEMA = "immich-quality-curator-config/v1"
+VERSION = "0.2.0"
+CANDIDATE_SCHEMA = "immich-ai-album-candidates/v2"
+RECOMMENDATION_SCHEMA = "immich-ai-album-recommendations/v2"
+CONFIG_SCHEMA = "immich-quality-curator-config/v2"
 
 
 def utc_now() -> datetime:
@@ -160,14 +161,14 @@ def normalize_candidate_plan(
             raise ValueError(f"Duplicate planId: {plan_id}")
         by_id[plan_id] = plan
 
-    selected_ids = requested_plan_ids or sorted(by_id)
-    missing_plans = sorted(set(selected_ids) - set(by_id))
+    processed_plan_ids = requested_plan_ids or sorted(by_id)
+    missing_plans = sorted(set(processed_plan_ids) - set(by_id))
     if missing_plans:
         raise ValueError("Unknown planId(s): " + ", ".join(missing_plans))
 
     normalized_plans: list[dict[str, Any]] = []
     all_asset_owners: dict[str, str] = {}
-    for plan_id in selected_ids:
+    for plan_id in processed_plan_ids:
         plan = by_id[plan_id]
         candidate_container = plan.get("candidates") or {}
         asset_ids = unique_strings(
@@ -192,22 +193,62 @@ def normalize_candidate_plan(
                 )
             all_asset_owners[asset_id] = plan_id
 
+        kind = str(plan.get("kind") or "")
+        membership_container = plan.get("albumMembership") or {}
+        if "assetIds" in membership_container:
+            membership_ids = unique_strings(membership_container.get("assetIds"))
+        elif plan.get("albumAssetIds") is not None:
+            membership_ids = unique_strings(plan.get("albumAssetIds"))
+        else:
+            membership_ids = list(asset_ids)
+        if len(membership_ids) != len(asset_ids) or set(membership_ids) != set(asset_ids):
+            raise ValueError(
+                f"Plan {plan_id}: album membership must equal the complete candidate set"
+            )
+        expected_membership_count = membership_container.get("count")
+        if (
+            expected_membership_count is not None
+            and int(expected_membership_count) != len(membership_ids)
+        ):
+            raise ValueError(
+                f"Plan {plan_id}: album membership count "
+                f"{expected_membership_count} != {len(membership_ids)}"
+            )
+        expected_membership_policy = (
+            "all-trip-candidates" if kind == "trip" else "all-planner-candidates"
+        )
+        membership_policy = str(
+            membership_container.get("policy")
+            or plan.get("albumMembershipPolicy")
+            or expected_membership_policy
+        )
+        if membership_policy != expected_membership_policy:
+            raise ValueError(
+                f"Plan {plan_id}: membership policy '{membership_policy}' must be "
+                f"'{expected_membership_policy}'"
+            )
+        if bool(membership_container.get("qualityFilteringAllowed", False)):
+            raise ValueError(
+                f"Plan {plan_id}: quality filtering cannot change album membership"
+            )
+
         stable_fields = {
             "planId": plan_id,
-            "kind": plan.get("kind"),
+            "kind": kind,
             "eventId": plan.get("eventId"),
             "month": plan.get("month"),
             "windowStart": plan.get("windowStart"),
             "windowEndExclusive": plan.get("windowEndExclusive")
             or plan.get("windowEnd"),
             "assetIds": sorted(asset_ids),
+            "albumMembershipPolicy": membership_policy,
         }
         revision = stable_hash(stable_fields)
         normalized_plans.append(
             {
                 "planId": plan_id,
                 "candidateRevision": revision,
-                "kind": plan.get("kind"),
+                "kind": kind,
                 "proposedAlbumName": plan.get("proposedAlbumName"),
                 "eventId": plan.get("eventId"),
                 "month": plan.get("month"),
@@ -227,6 +268,13 @@ def normalize_candidate_plan(
                     "assetIdsSha256": stable_hash(sorted(asset_ids)),
                     "assetIds": asset_ids,
                 },
+                "albumMembership": {
+                    "policy": membership_policy,
+                    "qualityFilteringAllowed": False,
+                    "count": len(membership_ids),
+                    "assetIdsSha256": stable_hash(sorted(membership_ids)),
+                    "assetIds": membership_ids,
+                },
             }
         )
 
@@ -235,7 +283,7 @@ def normalize_candidate_plan(
         "manifestId": "candidate-" + stable_hash(
             {
                 "sourceSha256": sha256_bytes(raw_bytes),
-                "planIds": selected_ids,
+                "planIds": processed_plan_ids,
             }
         ).split(":", 1)[1][:20],
         "generatedAt": iso_utc(),
@@ -704,46 +752,46 @@ def score_plan_records(
         )
         combined = sum(float(weights.get(name, 0.0)) * value for name, value in scores.items())
         if record["asset"].get("isFavorite"):
-            combined += float(config["selection"]["favoriteBonus"])
+            combined += float(config["highlights"]["favoriteBonus"])
         if str(record["asset"].get("type") or "").upper() == "VIDEO":
-            combined += float(config["selection"]["videoBonus"])
+            combined += float(config["highlights"]["videoBonus"])
         if record.get("errors"):
             combined -= 1.0
         record["normalizedScores"] = scores
         record["combinedScore"] = combined
 
 
-def target_selection_count(
+def target_highlight_count(
     plan: dict[str, Any], records: list[dict[str, Any]], config: dict[str, Any]
 ) -> int:
     days = {record["captureTimeParsed"].date().isoformat() for record in records}
     kind = str(plan.get("kind") or "")
-    policy = config["selection"].get(kind) or config["selection"]["trip"]
+    policy = config["highlights"].get(kind) or config["highlights"]["trip"]
     target = max(int(policy["minimum"]), len(days) * int(policy["perSourceDay"]))
     target = min(target, int(policy["maximum"]), len(records))
     return max(1, target)
 
 
-def select_records(
+def select_quality_highlights(
     plan: dict[str, Any], records: list[dict[str, Any]], config: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], int]:
-    quota = target_selection_count(plan, records, config)
-    maximum_per_burst = int(config["selection"]["maximumPerBurst"])
-    diversity_penalty = float(config["selection"]["diversityPenalty"])
-    selected: list[dict[str, Any]] = []
-    selected_ids: set[str] = set()
+    quota = target_highlight_count(plan, records, config)
+    maximum_per_burst = int(config["highlights"]["maximumPerBurst"])
+    diversity_penalty = float(config["highlights"]["diversityPenalty"])
+    highlighted: list[dict[str, Any]] = []
+    highlighted_ids: set[str] = set()
     cluster_counts: dict[str, int] = defaultdict(int)
     reasons: dict[str, set[str]] = defaultdict(set)
 
     eligible = [record for record in records if not record.get("errors")]
 
     def add(record: dict[str, Any], reason: str) -> bool:
-        if len(selected) >= quota or record["assetId"] in selected_ids:
+        if len(highlighted) >= quota or record["assetId"] in highlighted_ids:
             return False
         if cluster_counts[record["clusterId"]] >= maximum_per_burst:
             return False
-        selected.append(record)
-        selected_ids.add(record["assetId"])
+        highlighted.append(record)
+        highlighted_ids.add(record["assetId"])
         cluster_counts[record["clusterId"]] += 1
         reasons[record["assetId"]].add(reason)
         return True
@@ -770,11 +818,11 @@ def select_records(
         best = max(by_core_person[person], key=lambda item: item["combinedScore"])
         add(best, "core-person-coverage")
 
-    while len(selected) < quota:
+    while len(highlighted) < quota:
         candidates = [
             record
             for record in eligible
-            if record["assetId"] not in selected_ids
+            if record["assetId"] not in highlighted_ids
             and cluster_counts[record["clusterId"]] < maximum_per_burst
         ]
         if not candidates:
@@ -782,8 +830,8 @@ def select_records(
 
         def utility(record: dict[str, Any]) -> float:
             similarity = (
-                max(visual_similarity(record, chosen) for chosen in selected)
-                if selected
+                max(visual_similarity(record, chosen) for chosen in highlighted)
+                if highlighted
                 else 0.0
             )
             return record["combinedScore"] - diversity_penalty * similarity
@@ -799,19 +847,19 @@ def select_records(
         )
     }
     for record in records:
-        record["selected"] = record["assetId"] in selected_ids
+        record["qualityHighlighted"] = record["assetId"] in highlighted_ids
         record["qualityRank"] = quality_rank.get(record["assetId"])
-        if record["selected"]:
+        if record["qualityHighlighted"]:
             if record["clusterSize"] > 1:
                 reasons[record["assetId"]].add("burst-representative")
             record["reasonCodes"] = sorted(reasons[record["assetId"]])
         elif record.get("errors"):
-            record["reasonCodes"] = ["needs-review-scoring-error"]
+            record["reasonCodes"] = ["not-highlighted-scoring-error"]
         elif cluster_counts[record["clusterId"]] >= maximum_per_burst:
-            record["reasonCodes"] = ["burst-alternative"]
+            record["reasonCodes"] = ["not-highlighted-burst-alternative"]
         else:
-            record["reasonCodes"] = ["below-relative-quota"]
-    return sorted(selected, key=lambda item: item["captureTimeParsed"]), quota
+            record["reasonCodes"] = ["not-highlighted-relative-quota"]
+    return sorted(highlighted, key=lambda item: item["captureTimeParsed"]), quota
 
 
 def safe_text(value: Any) -> str:
@@ -828,8 +876,10 @@ def build_html_report(
     for album in albums:
         plan_id = album["planId"]
         records = records_by_plan[plan_id]
-        selected = [record for record in records if record["selected"]]
-        excluded = [record for record in records if not record["selected"]]
+        highlighted = [record for record in records if record["qualityHighlighted"]]
+        other_members = [
+            record for record in records if not record["qualityHighlighted"]
+        ]
 
         def cards(items: list[dict[str, Any]]) -> str:
             rendered: list[str] = []
@@ -852,35 +902,38 @@ def build_html_report(
 
         sections.append(
             f"<section><h2>{safe_text(album['album']['name'])}</h2>"
-            f"<p><code>{safe_text(plan_id)}</code> | selected {len(selected)}/{len(records)}"
-            f" | disposition {safe_text(album['disposition'])}</p>"
-            f"<div class='grid'>{cards(selected)}</div>"
-            f"<details><summary>Excluded candidates ({len(excluded)})</summary>"
-            f"<div class='grid excluded'>{cards(excluded)}</div></details></section>"
+            f"<p><code>{safe_text(plan_id)}</code> | album members {len(records)}"
+            f" | advisory quality highlights {len(highlighted)}"
+            f" | recommendation status {safe_text(album['recommendationStatus'])}</p>"
+            f"<h3>Advisory quality highlights</h3>"
+            f"<div class='grid'>{cards(highlighted)}</div>"
+            f"<details><summary>Other album members ({len(other_members)})</summary>"
+            f"<div class='grid other-members'>{cards(other_members)}</div></details></section>"
         )
 
     banner = (
         "MOCK integration run -- scores are not AI output."
         if mock_models
-        else "GPU AI draft from Immich previews; originals were not inspected or changed."
+        else "GPU quality recommendations from Immich previews; originals were not inspected or changed."
     )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Immich quality curation</title>
+<title>Immich quality recommendations</title>
 <style>
 body{{font-family:system-ui,sans-serif;margin:0;background:#f4f5f7;color:#17191c}}main{{max-width:1500px;margin:auto;padding:24px}}
 .banner{{padding:14px 18px;background:#fff4ce;border:1px solid #e2c45e;border-radius:10px}}section{{background:white;padding:18px;margin:22px 0;border-radius:12px}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}}.card{{border:1px solid #ddd;border-radius:9px;overflow:hidden;background:#fff}}
 .card img{{width:100%;height:165px;object-fit:cover;background:#ddd}}.meta{{display:flex;flex-direction:column;gap:3px;padding:9px;font-size:12px;overflow-wrap:anywhere}}
-.excluded{{opacity:.78;margin-top:14px}}summary{{cursor:pointer;margin:18px 0 8px}}code{{font-size:.9em}}
-</style></head><body><main><h1>Immich AI quality draft</h1><p class="banner">{safe_text(banner)} No album, asset, or original was changed.</p>{''.join(sections)}</main></body></html>"""
+.other-members{{opacity:.82;margin-top:14px}}summary{{cursor:pointer;margin:18px 0 8px}}code{{font-size:.9em}}
+</style></head><body><main><h1>Immich AI quality recommendations</h1><p class="banner">{safe_text(banner)} Every candidate remains an album member. Quality scores never change album membership. No album, asset, or original was changed.</p>{''.join(sections)}</main></body></html>"""
 
 
 def write_csv(path: Path, records: list[dict[str, Any]]) -> None:
     fields = [
         "planId",
         "assetId",
-        "selected",
+        "albumMember",
+        "qualityHighlighted",
         "qualityRank",
         "combinedScore",
         "captureTime",
@@ -906,7 +959,8 @@ def write_csv(path: Path, records: list[dict[str, Any]]) -> None:
                 {
                     "planId": record["planId"],
                     "assetId": record["assetId"],
-                    "selected": record["selected"],
+                    "albumMember": True,
+                    "qualityHighlighted": record["qualityHighlighted"],
                     "qualityRank": record.get("qualityRank"),
                     "combinedScore": f"{record['combinedScore']:.8f}",
                     "captureTime": record["captureTime"],
@@ -930,14 +984,17 @@ def write_csv(path: Path, records: list[dict[str, Any]]) -> None:
 def evidence_record(record: dict[str, Any], run_id: str) -> dict[str, Any]:
     asset = record["asset"]
     return {
-        "curatorRunId": run_id,
+        "recommendationRunId": run_id,
         "planId": record["planId"],
         "assetId": record["assetId"],
         "assetChecksum": asset.get("checksum"),
         "mediaType": asset.get("type"),
         "captureTime": record["captureTime"],
         "originalFileName": asset.get("originalFileName"),
-        "decision": "include" if record["selected"] else "exclude",
+        "albumMember": True,
+        "qualityRecommendation": (
+            "highlight" if record["qualityHighlighted"] else "not-highlighted"
+        ),
         "rank": record.get("qualityRank"),
         "clusterId": record["clusterId"],
         "clusterSize": record["clusterSize"],
@@ -1034,7 +1091,7 @@ def main() -> int:
         for plan in manifest["plans"]
         for asset_id in plan["candidates"]["assetIds"]
     }
-    log(f"Selected {len(manifest['plans'])} plans and {len(required_ids)} unique assets")
+    log(f"Processing {len(manifest['plans'])} plans and {len(required_ids)} unique assets")
 
     network = config["network"]
     client = ImmichReadOnlyClient(
@@ -1127,24 +1184,45 @@ def main() -> int:
         plan_records = records_by_plan[plan["planId"]]
         score_plan_records(plan_records, config)
         assign_burst_clusters(plan_records, config["burst"])
-        selected, quota = select_records(plan, plan_records, config)
-        selected_ids = [record["assetId"] for record in selected]
+        highlighted, quota = select_quality_highlights(plan, plan_records, config)
+        highlighted_ids = [record["assetId"] for record in highlighted]
+        membership = plan["albumMembership"]
+        record_ids = {record["assetId"] for record in plan_records}
+        membership_ids = set(membership["assetIds"])
+        if membership_ids != record_ids:
+            raise RuntimeError(
+                f"Plan {plan['planId']}: quality analysis changed album membership"
+            )
+        if not set(highlighted_ids).issubset(membership_ids):
+            raise RuntimeError(
+                f"Plan {plan['planId']}: a quality highlight is not an album member"
+            )
         error_count = sum(bool(record.get("errors")) for record in plan_records)
-        disposition = "needs-review" if error_count else "propose"
+        recommendation_status = "needs-review" if error_count else "ready"
         albums.append(
             {
                 "planId": plan["planId"],
                 "sourceCandidateRevision": plan["candidateRevision"],
-                "disposition": disposition,
+                "recommendationStatus": recommendation_status,
                 "album": {
                     "name": plan.get("proposedAlbumName"),
-                    "description": "Local AI draft from Immich previews; originals unchanged.",
+                    "description": "Complete planner membership; quality recommendations are advisory only.",
                 },
-                "selection": {
-                    "count": len(selected_ids),
+                "albumMembership": {
+                    "policy": membership["policy"],
+                    "qualityFilteringAllowed": False,
+                    "count": membership["count"],
+                    "assetIdsSha256": membership["assetIdsSha256"],
+                    "assetIds": membership["assetIds"],
+                },
+                "qualityHighlights": {
+                    "advisoryOnly": True,
+                    "affectsAlbumMembership": False,
+                    "purposes": ["future-memory", "cover-candidate"],
+                    "count": len(highlighted_ids),
                     "targetCount": quota,
-                    "assetIdsSha256": stable_hash(sorted(selected_ids)),
-                    "assetIds": selected_ids,
+                    "assetIdsSha256": stable_hash(sorted(highlighted_ids)),
+                    "assetIds": highlighted_ids,
                 },
                 "diagnostics": {
                     "candidateCount": len(plan_records),
@@ -1160,11 +1238,12 @@ def main() -> int:
             }
         )
         log(
-            f"{plan['planId']}: selected {len(selected_ids)}/{len(plan_records)} "
-            f"from {albums[-1]['diagnostics']['burstClusterCount']} visual clusters"
+            f"{plan['planId']}: {membership['count']} album members; "
+            f"{len(highlighted_ids)} advisory quality highlights from "
+            f"{albums[-1]['diagnostics']['burstClusterCount']} visual clusters"
         )
 
-    evidence_path = temporary_run_dir / "album-curation-evidence.jsonl"
+    evidence_path = temporary_run_dir / "album-recommendation-evidence.jsonl"
     evidence_lines = [
         canonical_bytes(evidence_record(record, run_id))
         for record in sorted(records, key=lambda item: (item["planId"], item["captureTimeParsed"], item["assetId"]))
@@ -1180,10 +1259,12 @@ def main() -> int:
             "recordCount": len(records_by_plan[album["planId"]]),
         }
 
-    curation = {
-        "schemaVersion": CURATION_SCHEMA,
-        "curationId": run_id,
+    recommendations = {
+        "schemaVersion": RECOMMENDATION_SCHEMA,
+        "recommendationId": run_id,
         "generatedAt": iso_utc(),
+        "advisoryOnly": True,
+        "affectsAlbumMembership": False,
         "sourceManifest": {
             "manifestId": manifest["manifestId"],
             "path": manifest_path.name,
@@ -1213,10 +1294,13 @@ def main() -> int:
             "immichMutationsPerformed": False,
             "originalsChanged": False,
             "applySupported": False,
+            "qualityAffectsAlbumMembership": False,
         },
         "albums": albums,
     }
-    atomic_write_json(temporary_run_dir / "album-curation.json", curation)
+    atomic_write_json(
+        temporary_run_dir / "album-recommendations.json", recommendations
+    )
     write_csv(temporary_run_dir / "asset-scores.csv", records)
     html_report = build_html_report(
         final_run_dir, albums, records_by_plan, arguments.mock_models
@@ -1230,15 +1314,21 @@ def main() -> int:
             "runId": run_id,
             "planCount": len(albums),
             "candidateCount": len(records),
-            "selectedCount": sum(album["selection"]["count"] for album in albums),
+            "albumMembershipCount": sum(
+                album["albumMembership"]["count"] for album in albums
+            ),
+            "qualityHighlightCount": sum(
+                album["qualityHighlights"]["count"] for album in albums
+            ),
             "mockModels": arguments.mock_models,
             "immichMutationsPerformed": False,
+            "qualityAffectsAlbumMembership": False,
             "report": "index.html",
         },
     )
 
     os.replace(temporary_run_dir, final_run_dir)
-    log(f"Completed immutable draft: {final_run_dir}")
+    log(f"Completed immutable recommendation run: {final_run_dir}")
     log(f"Open report: {final_run_dir / 'index.html'}")
     log("Immich was not changed.")
     return 0

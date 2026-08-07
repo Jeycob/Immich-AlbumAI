@@ -1,12 +1,26 @@
 {
-  "schemaVersion": 1,
-  "pipelineVersion": "contract-golden-v1",
+  "schemaVersion": 2,
+  "pipelineVersion": "contract-golden-v2",
   "mutationMode": "none",
   "apiWriteOperations": 0,
   "plans": [
     {
       "planId": "trip:fixture-roadtrip",
-      "selectedAssetIds": [
+      "albumAssetIds": [
+        "t-arrive-blur",
+        "t-arrive-best",
+        "t-arrive-copy",
+        "t-family-closed",
+        "t-family-best",
+        "t-day2-museum",
+        "t-day2-evening",
+        "t-day2-corrupt",
+        "t-day3-only",
+        "shared-landmark",
+        "t-live-photo",
+        "t-live-video"
+      ],
+      "highlightAssetIds": [
         "t-arrive-best",
         "t-family-best",
         "t-day2-museum",
@@ -15,104 +29,117 @@
         "shared-landmark",
         "t-live-photo"
       ],
-      "manualReviewDays": [],
+      "highlightReviewDays": [],
       "decisions": [
         {
           "assetId": "t-arrive-blur",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-arrive-best",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "best-in-burst",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-arrive-copy",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "exact-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-family-closed",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-family-best",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "best-in-burst",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-day2-museum",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-day2-evening",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-day2-corrupt",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "hard-reject:decode-failed",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-day3-only",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "coverage-best-available",
           "coverageOverride": true,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "shared-landmark",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "specific-trip-story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-live-photo",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "capture-unit-best",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         },
         {
           "assetId": "t-live-video",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "capture-unit-redundant",
           "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
+          "highlightOwnerPlanId": "trip:fixture-roadtrip"
         }
       ]
     },
     {
       "planId": "month:2025-07",
-      "selectedAssetIds": [
+      "albumAssetIds": [
+        "m-burst-01",
+        "m-burst-02",
+        "m-burst-03",
+        "m-burst-04",
+        "m-burst-05",
+        "m-burst-best",
+        "m-week2-family",
+        "m-corrupt-only",
+        "m-portrait",
+        "m-panorama",
+        "m-carry-june"
+      ],
+      "highlightAssetIds": [
         "m-burst-best",
         "m-week2-family",
         "m-portrait",
         "m-panorama",
         "m-carry-june"
       ],
-      "manualReviewDays": [
+      "highlightReviewDays": [
         {
           "day": "2025-07-21",
           "reason": "all-candidates-hard-rejected"
@@ -120,88 +147,81 @@
       ],
       "decisions": [
         {
-          "assetId": "shared-landmark",
-          "status": "rejected",
-          "reason": "owned-by-plan:trip:fixture-roadtrip",
-          "coverageOverride": false,
-          "ownerPlanId": "trip:fixture-roadtrip"
-        },
-        {
           "assetId": "m-burst-01",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-burst-02",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-burst-03",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-burst-04",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-burst-05",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "lower-quality-near-duplicate",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-burst-best",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "best-in-burst",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-week2-family",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-corrupt-only",
-          "status": "rejected",
+          "highlightStatus": "not-highlighted",
           "reason": "hard-reject:decode-failed",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-portrait",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "distinct-story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-panorama",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "distinct-story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         },
         {
           "assetId": "m-carry-june",
-          "status": "selected",
+          "highlightStatus": "highlighted",
           "reason": "carried-story-anchor",
           "coverageOverride": false,
-          "ownerPlanId": "month:2025-07"
+          "highlightOwnerPlanId": "month:2025-07"
         }
       ]
     }

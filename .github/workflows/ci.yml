@@ -42,6 +42,9 @@ jobs:
       - name: Compile the Python curator
         run: python -m py_compile src/quality-curator/curate.py
 
+      - name: Run quality-curator normalizer contract tests
+        run: python tests/quality-curator/test_normalize_candidate_plan.py
+
       - name: Run event-engine tests
         shell: pwsh
         run: |

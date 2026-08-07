@@ -217,6 +217,36 @@ function Get-TripProposalName {
   return "AI draft - $prefix - $($start.ToString('yyyy-MM-dd')) - $countries"
 }
 
+function New-AlbumMembership {
+  param(
+    [Parameter(Mandatory = $true)][string]$Kind,
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$CandidateAssetIds
+  )
+
+  $assetIds = @(
+    $CandidateAssetIds |
+      Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+      ForEach-Object { ([string]$_).Trim() } |
+      Select-Object -Unique
+  )
+  if ($assetIds.Count -ne $CandidateAssetIds.Count) {
+    throw "Album membership for '$Kind' must contain every candidate exactly once."
+  }
+
+  $policy = if ($Kind -eq 'trip') {
+    'all-trip-candidates'
+  } else {
+    'all-planner-candidates'
+  }
+
+  return [pscustomobject]@{
+    policy = $policy
+    qualityFilteringAllowed = $false
+    count = $assetIds.Count
+    assetIds = $assetIds
+  }
+}
+
 Write-Host 'Loading assets from Immich (read-only)...'
 
 $allAssets = [Collections.Generic.List[object]]::new()
@@ -376,9 +406,10 @@ foreach ($event in $events) {
     month = $null
     windowStart = $windowStart.ToString('o')
     windowEnd = $windowEndExclusive.ToString('o')
-    candidateCount = $candidateAssets.Count
+    candidateCount = $candidateIds.Count
     familyFaceAssetCount = @($candidateAssets | Where-Object { Test-HasCorePerson $_ }).Count
     candidateAssetIds = $candidateIds
+    albumMembership = New-AlbumMembership -Kind 'trip' -CandidateAssetIds $candidateIds
   })
 }
 
@@ -462,6 +493,11 @@ foreach ($monthGroup in $monthGroups) {
       ForEach-Object { [string]$_._day } |
       Sort-Object -Unique
   )
+  $monthlyCandidateIds = @(
+    $candidateAssets |
+      ForEach-Object { [string]$_.id } |
+      Select-Object -Unique
+  )
 
   $plans.Add([pscustomobject]@{
     planId = "month:$month"
@@ -473,13 +509,14 @@ foreach ($monthGroup in $monthGroups) {
     month = $month
     windowStart = "$month-01"
     windowEnd = $null
-    candidateCount = $candidateAssets.Count
+    candidateCount = $monthlyCandidateIds.Count
     carriedCandidateCount = $carriedCandidateCount
     familyFaceAssetCount = $familyFaceAssets.Count
     sourceMonths = @($sourceMonths | Sort-Object)
     sourceDayCount = $sourceDays.Count
     sourceDays = $sourceDays
-    candidateAssetIds = @($candidateAssets | ForEach-Object { [string]$_.id } | Select-Object -Unique)
+    candidateAssetIds = $monthlyCandidateIds
+    albumMembership = New-AlbumMembership -Kind 'monthly-family' -CandidateAssetIds $monthlyCandidateIds
   })
 
   $carryOverAssetIds.Clear()
@@ -504,6 +541,8 @@ $orderedPlans |
   Select-Object planId, kind, proposedAlbumName, eventId, participantType, tripType,
     month, windowStart, windowEnd, candidateCount, carriedCandidateCount,
     familyFaceAssetCount, sourceDayCount,
+    @{Name = 'membershipPolicy'; Expression = { [string]$_.albumMembership.policy }},
+    @{Name = 'albumAssetCount'; Expression = { [int]$_.albumMembership.count }},
     @{Name = 'sourceMonths'; Expression = { @($_.sourceMonths) -join ', ' }} |
   Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding utf8
 

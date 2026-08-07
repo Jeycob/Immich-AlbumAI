@@ -112,30 +112,30 @@ function Get-DecisionIndex {
     -Description "Decisions for plan '$PlanId'")
 }
 
-function Test-OwnedByAnotherPlan {
+function Test-HighlightOwnedByAnotherPlan {
   param(
     [Parameter(Mandatory = $true)][object]$Decision,
     [Parameter(Mandatory = $true)][string]$PlanId
   )
 
-  $ownerPlanId = ([string]$Decision.ownerPlanId).Trim()
+  $highlightOwnerPlanId = ([string]$Decision.highlightOwnerPlanId).Trim()
   return (
-    -not [string]::IsNullOrWhiteSpace($ownerPlanId) -and
-    $ownerPlanId -ine $PlanId
+    -not [string]::IsNullOrWhiteSpace($highlightOwnerPlanId) -and
+    $highlightOwnerPlanId -ine $PlanId
   )
 }
 
-function Get-ManualReviewDaySet {
-  param([AllowEmptyCollection()][object[]]$ManualReviewDays)
+function Get-HighlightReviewDaySet {
+  param([AllowEmptyCollection()][object[]]$HighlightReviewDays)
 
   $set = [Collections.Generic.HashSet[string]]::new(
     [StringComparer]::OrdinalIgnoreCase
   )
-  foreach ($review in @($ManualReviewDays)) {
+  foreach ($review in @($HighlightReviewDays)) {
     $day = ([string]$review.day).Trim()
-    Assert-True (-not [string]::IsNullOrWhiteSpace($day)) 'A manual-review entry has no day.'
+    Assert-True (-not [string]::IsNullOrWhiteSpace($day)) 'A highlight-review entry has no day.'
     Assert-True (-not [string]::IsNullOrWhiteSpace([string]$review.reason)) `
-      "Manual-review day '$day' has no reason."
+      "Highlight-review day '$day' has no reason."
     [void]$set.Add($day)
   }
   return ,$set
@@ -146,9 +146,12 @@ function Get-IdSignature {
 
   $lines = [Collections.Generic.List[string]]::new()
   foreach ($planResult in @($Result.plans | Sort-Object planId)) {
-    $selected = @($planResult.selectedAssetIds | ForEach-Object { [string]$_ } | Sort-Object)
-    $reviews = @($planResult.manualReviewDays | ForEach-Object { [string]$_.day } | Sort-Object)
-    $lines.Add("$([string]$planResult.planId)|ids=$($selected -join ',')|review=$($reviews -join ',')")
+    $albumAssets = @($planResult.albumAssetIds | ForEach-Object { [string]$_ } | Sort-Object)
+    $highlights = @($planResult.highlightAssetIds | ForEach-Object { [string]$_ } | Sort-Object)
+    $reviews = @($planResult.highlightReviewDays | ForEach-Object { [string]$_.day } | Sort-Object)
+    $lines.Add(
+      "$([string]$planResult.planId)|album=$($albumAssets -join ',')|highlights=$($highlights -join ',')|review=$($reviews -join ',')"
+    )
   }
   return $lines -join "`n"
 }
@@ -161,16 +164,26 @@ function Get-SemanticSignature {
 
   $lines = [Collections.Generic.List[string]]::new()
   foreach ($planResult in @($Result.plans | Sort-Object planId)) {
-    $contentKeys = [Collections.Generic.List[string]]::new()
-    foreach ($assetIdValue in @($planResult.selectedAssetIds)) {
+    $albumContentKeys = [Collections.Generic.List[string]]::new()
+    foreach ($assetIdValue in @($planResult.albumAssetIds)) {
       $assetId = [string]$assetIdValue
       Assert-True ($AssetsById.ContainsKey($assetId)) `
-        "Semantic signature references unknown asset '$assetId'."
-      $contentKeys.Add([string]$AssetsById[$assetId].contentKey)
+        "Semantic album signature references unknown asset '$assetId'."
+      $albumContentKeys.Add([string]$AssetsById[$assetId].contentKey)
     }
-    $selected = @($contentKeys | Sort-Object -Unique)
-    $reviews = @($planResult.manualReviewDays | ForEach-Object { [string]$_.day } | Sort-Object)
-    $lines.Add("$([string]$planResult.planId)|content=$($selected -join ',')|review=$($reviews -join ',')")
+    $highlightContentKeys = [Collections.Generic.List[string]]::new()
+    foreach ($assetIdValue in @($planResult.highlightAssetIds)) {
+      $assetId = [string]$assetIdValue
+      Assert-True ($AssetsById.ContainsKey($assetId)) `
+        "Semantic highlight signature references unknown asset '$assetId'."
+      $highlightContentKeys.Add([string]$AssetsById[$assetId].contentKey)
+    }
+    $albumContent = @($albumContentKeys | Sort-Object -Unique)
+    $highlightContent = @($highlightContentKeys | Sort-Object -Unique)
+    $reviews = @($planResult.highlightReviewDays | ForEach-Object { [string]$_.day } | Sort-Object)
+    $lines.Add(
+      "$([string]$planResult.planId)|album-content=$($albumContent -join ',')|highlight-content=$($highlightContent -join ',')|review=$($reviews -join ',')"
+    )
   }
   return $lines -join "`n"
 }
@@ -184,6 +197,10 @@ function Test-VisualCurationResult {
     [double]$PreferredQuality = 0.55
   )
 
+  Assert-Equal ([int]$Result.schemaVersion) 2 `
+    'Curation output must use schemaVersion=2.'
+  Assert-True (([string]$Result.pipelineVersion) -match 'v2$') `
+    'Curation output pipelineVersion must identify the v2 contract.'
   Assert-Equal ([string]$Result.mutationMode) 'none' `
     'Curation output must explicitly declare mutationMode=none.'
   Assert-Equal ([int]$Result.apiWriteOperations) 0 `
@@ -204,12 +221,13 @@ function Test-VisualCurationResult {
     Assert-True ($plansById.ContainsKey($planId)) "Unexpected result plan '$planId'."
   }
 
-  $selectedGlobally = [Collections.Generic.List[object]]::new()
+  $highlightsGlobally = [Collections.Generic.List[object]]::new()
   $candidateTotal = 0
-  $selectedTotal = 0
-  $rejectedTotal = 0
-  $manualReviewDayTotal = 0
-  $largeClusterCompression = [Collections.Generic.List[double]]::new()
+  $albumMemberTotal = 0
+  $highlightTotal = 0
+  $notHighlightedTotal = 0
+  $highlightReviewDayTotal = 0
+  $largeClusterHighlightCompression = [Collections.Generic.List[double]]::new()
 
   foreach ($planId in @($plansById.Keys | Sort-Object)) {
     $plan = $plansById[$planId]
@@ -217,6 +235,8 @@ function Test-VisualCurationResult {
     $candidateIds = @($plan.candidateAssetIds | ForEach-Object { [string]$_ })
     $candidateTotal += $candidateIds.Count
 
+    Assert-Equal ([int]$plan.candidateCount) $candidateIds.Count `
+      "Plan '$planId' candidateCount does not match candidateAssetIds."
     Assert-Equal @($candidateIds | Sort-Object -Unique).Count $candidateIds.Count `
       "Plan '$planId' contains duplicate candidate IDs."
     foreach ($candidateId in $candidateIds) {
@@ -232,55 +252,69 @@ function Test-VisualCurationResult {
       -Message "Plan '$planId' decision IDs do not reconcile with candidate IDs."
 
     foreach ($decision in $decisions) {
-      $status = ([string]$decision.status).Trim().ToLowerInvariant()
-      Assert-True ($status -in @('selected', 'rejected')) `
-        "Plan '$planId' asset '$([string]$decision.assetId)' has invalid status '$status'."
+      $highlightStatus = ([string]$decision.highlightStatus).Trim().ToLowerInvariant()
+      Assert-True ($highlightStatus -in @('highlighted', 'not-highlighted')) `
+        "Plan '$planId' asset '$([string]$decision.assetId)' has invalid highlight status '$highlightStatus'."
       Assert-True (-not [string]::IsNullOrWhiteSpace([string]$decision.reason)) `
         "Plan '$planId' asset '$([string]$decision.assetId)' has no audit reason."
     }
 
-    $selectedIds = @($planResult.selectedAssetIds | ForEach-Object { [string]$_ })
-    Assert-Equal @($selectedIds | Sort-Object -Unique).Count $selectedIds.Count `
-      "Plan '$planId' contains duplicate selected IDs."
-    $selectedFromDecisions = @(
+    $albumAssetIds = @($planResult.albumAssetIds | ForEach-Object { [string]$_ })
+    Assert-Equal @($albumAssetIds | Sort-Object -Unique).Count $albumAssetIds.Count `
+      "Plan '$planId' contains duplicate album asset IDs."
+    Assert-SetEqual -Actual $albumAssetIds -Expected $candidateIds `
+      -Message "Plan '$planId' albumAssetIds must equal its authoritative candidate IDs."
+
+    $highlightIds = @($planResult.highlightAssetIds | ForEach-Object { [string]$_ })
+    Assert-Equal @($highlightIds | Sort-Object -Unique).Count $highlightIds.Count `
+      "Plan '$planId' contains duplicate highlight IDs."
+    foreach ($highlightId in $highlightIds) {
+      Assert-True ($decisionsById.ContainsKey($highlightId)) `
+        "Plan '$planId' highlight '$highlightId' is not an authoritative candidate."
+    }
+    $highlightedFromDecisions = @(
       $decisions |
-        Where-Object { ([string]$_.status) -ieq 'selected' } |
+        Where-Object { ([string]$_.highlightStatus) -ieq 'highlighted' } |
         ForEach-Object { [string]$_.assetId }
     )
-    Assert-SetEqual -Actual $selectedIds -Expected $selectedFromDecisions `
-      -Message "Plan '$planId' selectedAssetIds disagree with decision statuses."
+    Assert-SetEqual -Actual $highlightIds -Expected $highlightedFromDecisions `
+      -Message "Plan '$planId' highlightAssetIds disagree with decision highlight statuses."
 
-    $selectedTotal += $selectedIds.Count
-    $rejectedTotal += ($candidateIds.Count - $selectedIds.Count)
-    $manualReviews = Get-ManualReviewDaySet -ManualReviewDays @($planResult.manualReviewDays)
-    $manualReviewDayTotal += $manualReviews.Count
+    $albumMemberTotal += $albumAssetIds.Count
+    $highlightTotal += $highlightIds.Count
+    $notHighlightedTotal += ($candidateIds.Count - $highlightIds.Count)
+    $highlightReviews = Get-HighlightReviewDaySet `
+      -HighlightReviewDays @($planResult.highlightReviewDays)
+    $highlightReviewDayTotal += $highlightReviews.Count
 
-    foreach ($selectedId in $selectedIds) {
-      $feature = $assetsById[$selectedId]
-      $decision = $decisionsById[$selectedId]
+    foreach ($highlightId in $highlightIds) {
+      $feature = $assetsById[$highlightId]
+      $decision = $decisionsById[$highlightId]
       Assert-True (-not [bool]$feature.hardReject) `
-        "Hard-rejected asset '$selectedId' was selected in plan '$planId'."
+        "Hard-rejected asset '$highlightId' was highlighted in plan '$planId'."
       if ([double]$feature.qualityScore -lt $PreferredQuality) {
         Assert-True ([bool]$decision.coverageOverride) `
-          "Low-quality selected asset '$selectedId' must be an explicit coverage override."
+          "Low-quality highlighted asset '$highlightId' must be an explicit coverage override."
       }
-      $selectedGlobally.Add([pscustomobject]@{
+      $highlightsGlobally.Add([pscustomobject]@{
         planId = $planId
-        assetId = $selectedId
+        assetId = $highlightId
         feature = $feature
       })
     }
 
     $candidateFeatures = @($candidateIds | ForEach-Object { $assetsById[$_] })
 
-    # Every day with at least one eligible, plan-owned candidate must survive.
-    # A day with only hard rejects must be explicitly surfaced for review.
+    # Every day with an eligible, plan-owned candidate must have a highlight.
+    # A day with only hard rejects must be surfaced for highlight review.
     foreach ($dayGroup in @($candidateFeatures | Group-Object sourceDay)) {
       $day = [string]$dayGroup.Name
       $active = @(
         $dayGroup.Group |
           Where-Object {
-            -not (Test-OwnedByAnotherPlan -Decision $decisionsById[[string]$_.assetId] -PlanId $planId)
+            -not (Test-HighlightOwnedByAnotherPlan `
+              -Decision $decisionsById[[string]$_.assetId] `
+              -PlanId $planId)
           }
       )
       if ($active.Count -eq 0) {
@@ -288,44 +322,50 @@ function Test-VisualCurationResult {
       }
 
       $eligible = @($active | Where-Object { -not [bool]$_.hardReject })
-      $selectedOnDay = @(
+      $highlightedOnDay = @(
         $eligible |
-          Where-Object { ([string]$decisionsById[[string]$_.assetId].status) -ieq 'selected' }
+          Where-Object {
+            ([string]$decisionsById[[string]$_.assetId].highlightStatus) -ieq 'highlighted'
+          }
       )
       if ($eligible.Count -gt 0) {
-        Assert-True ($selectedOnDay.Count -ge 1) `
-          "Plan '$planId' lost all eligible story coverage for day '$day'."
+        Assert-True ($highlightedOnDay.Count -ge 1) `
+          "Plan '$planId' has no eligible highlight for day '$day'."
       } else {
-        Assert-True ($manualReviews.Contains($day)) `
-          "Plan '$planId' day '$day' has only hard rejects but is not marked for manual review."
+        Assert-True ($highlightReviews.Contains($day)) `
+          "Plan '$planId' day '$day' has only hard rejects but is not marked for highlight review."
       }
     }
 
-    # Required story beats are preserved unless every candidate is a hard reject
-    # or owned by a more specific plan.
+    # Required story beats receive a highlight unless every candidate is a hard
+    # reject or its highlight is owned by a more specific plan.
     $requiredStoryAssets = @($candidateFeatures | Where-Object { [bool]$_.storyRequired })
     foreach ($storyGroup in @($requiredStoryAssets | Group-Object storyKey)) {
       $eligible = @(
         $storyGroup.Group |
           Where-Object {
             -not [bool]$_.hardReject -and
-            -not (Test-OwnedByAnotherPlan -Decision $decisionsById[[string]$_.assetId] -PlanId $planId)
+            -not (Test-HighlightOwnedByAnotherPlan `
+              -Decision $decisionsById[[string]$_.assetId] `
+              -PlanId $planId)
           }
       )
       if ($eligible.Count -eq 0) {
         continue
       }
-      $selectedForStory = @(
+      $highlightedForStory = @(
         $eligible |
-          Where-Object { ([string]$decisionsById[[string]$_.assetId].status) -ieq 'selected' }
+          Where-Object {
+            ([string]$decisionsById[[string]$_.assetId].highlightStatus) -ieq 'highlighted'
+          }
       )
-      Assert-True ($selectedForStory.Count -ge 1) `
-        "Plan '$planId' lost required story beat '$([string]$storyGroup.Name)'."
+      Assert-True ($highlightedForStory.Count -ge 1) `
+        "Plan '$planId' has no highlight for required story beat '$([string]$storyGroup.Name)'."
     }
 
     # Redundancy caps apply to exact copies, perceptual near-duplicates, shutter
-    # bursts, and Live Photo/video capture units. The chosen representative must
-    # be at most WinnerEpsilon below the best eligible frame in that group.
+    # bursts, and Live Photo/video capture units. The advisory highlight must be
+    # at most WinnerEpsilon below the best eligible frame in that group.
     foreach ($groupField in @(
       'exactDuplicateKey',
       'nearDuplicateKey',
@@ -341,34 +381,38 @@ function Test-VisualCurationResult {
           $redundancyGroup.Group |
             Where-Object {
               -not [bool]$_.hardReject -and
-              -not (Test-OwnedByAnotherPlan -Decision $decisionsById[[string]$_.assetId] -PlanId $planId)
+              -not (Test-HighlightOwnedByAnotherPlan `
+                -Decision $decisionsById[[string]$_.assetId] `
+                -PlanId $planId)
             }
         )
         if ($eligible.Count -eq 0) {
           continue
         }
-        $selectedInGroup = @(
+        $highlightedInGroup = @(
           $eligible |
-            Where-Object { ([string]$decisionsById[[string]$_.assetId].status) -ieq 'selected' }
+            Where-Object {
+              ([string]$decisionsById[[string]$_.assetId].highlightStatus) -ieq 'highlighted'
+            }
         )
-        Assert-True ($selectedInGroup.Count -le 1) `
-          "Plan '$planId' selected more than one item from $groupField '$([string]$redundancyGroup.Name)'."
-        if ($selectedInGroup.Count -eq 1) {
+        Assert-True ($highlightedInGroup.Count -le 1) `
+          "Plan '$planId' highlighted more than one item from $groupField '$([string]$redundancyGroup.Name)'."
+        if ($highlightedInGroup.Count -eq 1) {
           $bestScore = [double](
             $eligible |
               Measure-Object -Property qualityScore -Maximum
           ).Maximum
-          $winnerScore = [double]$selectedInGroup[0].qualityScore
+          $winnerScore = [double]$highlightedInGroup[0].qualityScore
           Assert-True ($winnerScore + $WinnerEpsilon -ge $bestScore) `
-            "Plan '$planId' chose quality $winnerScore instead of $bestScore in $groupField '$([string]$redundancyGroup.Name)'."
+            "Plan '$planId' highlighted quality $winnerScore instead of $bestScore in $groupField '$([string]$redundancyGroup.Name)'."
         }
 
         if (
           $eligible.Count -ge 5 -and
           $groupField -in @('nearDuplicateKey', 'burstKey')
         ) {
-          $compression = 1.0 - ($selectedInGroup.Count / [double]$eligible.Count)
-          $largeClusterCompression.Add($compression)
+          $compression = 1.0 - ($highlightedInGroup.Count / [double]$eligible.Count)
+          $largeClusterHighlightCompression.Add($compression)
           Assert-True ($compression -ge 0.80) `
             "Plan '$planId' compressed large cluster '$([string]$redundancyGroup.Name)' by less than 80%."
         }
@@ -376,25 +420,28 @@ function Test-VisualCurationResult {
     }
   }
 
-  # No raw asset and no canonical content may be selected in two plans unless
+  # No raw asset and no canonical content may be highlighted in two plans unless
   # the feature explicitly opts into sharing.
-  foreach ($assetGroup in @($selectedGlobally | Group-Object assetId)) {
+  foreach ($assetGroup in @($highlightsGlobally | Group-Object assetId)) {
     $sharingAllowed = @($assetGroup.Group | Where-Object { [bool]$_.feature.allowShared }).Count -gt 0
     if (-not $sharingAllowed) {
       Assert-True ($assetGroup.Count -le 1) `
-        "Asset '$([string]$assetGroup.Name)' is selected across multiple plans."
+        "Asset '$([string]$assetGroup.Name)' is highlighted across multiple plans."
     }
   }
-  foreach ($contentGroup in @($selectedGlobally | Group-Object { [string]$_.feature.contentKey })) {
+  foreach ($contentGroup in @($highlightsGlobally | Group-Object { [string]$_.feature.contentKey })) {
     $sharingAllowed = @($contentGroup.Group | Where-Object { [bool]$_.feature.allowShared }).Count -gt 0
     if (-not $sharingAllowed) {
       Assert-True ($contentGroup.Count -le 1) `
-        "Content '$([string]$contentGroup.Name)' is selected across multiple plans."
+        "Content '$([string]$contentGroup.Name)' is highlighted across multiple plans."
     }
   }
 
-  $minimumCompression = if ($largeClusterCompression.Count -gt 0) {
-    [Math]::Round([double]($largeClusterCompression | Measure-Object -Minimum).Minimum, 4)
+  $minimumHighlightCompression = if ($largeClusterHighlightCompression.Count -gt 0) {
+    [Math]::Round(
+      [double]($largeClusterHighlightCompression | Measure-Object -Minimum).Minimum,
+      4
+    )
   } else {
     $null
   }
@@ -402,10 +449,11 @@ function Test-VisualCurationResult {
   return [pscustomobject]@{
     planCount = $plansById.Count
     candidateCount = $candidateTotal
-    selectedCount = $selectedTotal
-    rejectedCount = $rejectedTotal
-    manualReviewDayCount = $manualReviewDayTotal
-    minimumLargeClusterCompression = $minimumCompression
+    albumMemberCount = $albumMemberTotal
+    highlightCount = $highlightTotal
+    notHighlightedCount = $notHighlightedTotal
+    highlightReviewDayCount = $highlightReviewDayTotal
+    minimumLargeClusterHighlightCompression = $minimumHighlightCompression
     idSignature = Get-IdSignature -Result $Result
     semanticSignature = Get-SemanticSignature -Result $Result -AssetsById $assetsById
   }
@@ -573,7 +621,7 @@ $candidateMetrics = Test-VisualCurationResult `
   -PreferredQuality $MinimumPreferredQuality
 
 Assert-Equal $candidateMetrics.idSignature $goldenMetrics.idSignature `
-  'Candidate selection does not match the golden contract fixture.'
+  'Candidate membership or highlights do not match the golden contract fixture.'
 
 Assert-Equal (Get-FileDigest $albumPlanPath) $inputHashesBefore.albumPlan `
   'Contract validation modified album-plan fixture.'
@@ -589,13 +637,13 @@ $negativeControlsPassed = 0
 $badBurst = Copy-JsonObject -Value $goldenResult
 $badBurstPlan = @($badBurst.plans | Where-Object { $_.planId -eq 'month:2025-07' })[0]
 $badBurstDecision = @($badBurstPlan.decisions | Where-Object { $_.assetId -eq 'm-burst-05' })[0]
-$badBurstDecision.status = 'selected'
+$badBurstDecision.highlightStatus = 'highlighted'
 $badBurstDecision.reason = 'incorrect-second-burst-frame'
-$badBurstPlan.selectedAssetIds = @($badBurstPlan.selectedAssetIds) + @('m-burst-05')
+$badBurstPlan.highlightAssetIds = @($badBurstPlan.highlightAssetIds) + @('m-burst-05')
 Assert-ContractRejects `
   -Name 'burst cap' `
   -InvalidResult $badBurst `
-  -ExpectedMessagePattern 'selected more than one item from nearDuplicateKey' `
+  -ExpectedMessagePattern 'highlighted more than one item from nearDuplicateKey' `
   -Plans $plans `
   -Assets $assets `
   -WinnerEpsilon $QualityEpsilon `
@@ -605,33 +653,62 @@ $negativeControlsPassed++
 $badStory = Copy-JsonObject -Value $goldenResult
 $badStoryPlan = @($badStory.plans | Where-Object { $_.planId -eq 'trip:fixture-roadtrip' })[0]
 $badStoryDecision = @($badStoryPlan.decisions | Where-Object { $_.assetId -eq 't-day2-evening' })[0]
-$badStoryDecision.status = 'rejected'
+$badStoryDecision.highlightStatus = 'not-highlighted'
 $badStoryDecision.reason = 'incorrect-story-loss'
-$badStoryPlan.selectedAssetIds = @(
-  $badStoryPlan.selectedAssetIds | Where-Object { $_ -ne 't-day2-evening' }
+$badStoryPlan.highlightAssetIds = @(
+  $badStoryPlan.highlightAssetIds | Where-Object { $_ -ne 't-day2-evening' }
 )
 Assert-ContractRejects `
   -Name 'required story coverage' `
   -InvalidResult $badStory `
-  -ExpectedMessagePattern "lost required story beat 'day2-evening'" `
+  -ExpectedMessagePattern "no highlight for required story beat 'day2-evening'" `
   -Plans $plans `
   -Assets $assets `
   -WinnerEpsilon $QualityEpsilon `
   -PreferredQuality $MinimumPreferredQuality
 $negativeControlsPassed++
 
+$badMembership = Copy-JsonObject -Value $goldenResult
+$badMembershipPlan = @(
+  $badMembership.plans | Where-Object { $_.planId -eq 'trip:fixture-roadtrip' }
+)[0]
+$badMembershipPlan.albumAssetIds = @($badMembershipPlan.highlightAssetIds)
+Assert-ContractRejects `
+  -Name 'album membership pruning' `
+  -InvalidResult $badMembership `
+  -ExpectedMessagePattern 'albumAssetIds must equal its authoritative candidate IDs' `
+  -Plans $plans `
+  -Assets $assets `
+  -WinnerEpsilon $QualityEpsilon `
+  -PreferredQuality $MinimumPreferredQuality
+$negativeControlsPassed++
+
+$badOverlapPlans = Copy-JsonObject -Value $plans
+$badOverlapInputPlan = @(
+  $badOverlapPlans | Where-Object { $_.planId -eq 'month:2025-07' }
+)[0]
+$badOverlapInputPlan.candidateCount = 12
+$badOverlapInputPlan.candidateAssetIds = @(
+  $badOverlapInputPlan.candidateAssetIds
+) + @('shared-landmark')
 $badOverlap = Copy-JsonObject -Value $goldenResult
 $badOverlapPlan = @($badOverlap.plans | Where-Object { $_.planId -eq 'month:2025-07' })[0]
-$badOverlapDecision = @($badOverlapPlan.decisions | Where-Object { $_.assetId -eq 'shared-landmark' })[0]
-$badOverlapDecision.status = 'selected'
-$badOverlapDecision.reason = 'incorrect-cross-plan-selection'
-$badOverlapDecision.ownerPlanId = 'month:2025-07'
-$badOverlapPlan.selectedAssetIds = @($badOverlapPlan.selectedAssetIds) + @('shared-landmark')
+$badOverlapPlan.albumAssetIds = @($badOverlapPlan.albumAssetIds) + @('shared-landmark')
+$badOverlapPlan.highlightAssetIds = @($badOverlapPlan.highlightAssetIds) + @('shared-landmark')
+$badOverlapPlan.decisions = @($badOverlapPlan.decisions) + @(
+  [pscustomobject]@{
+    assetId = 'shared-landmark'
+    highlightStatus = 'highlighted'
+    reason = 'incorrect-cross-plan-highlight'
+    coverageOverride = $false
+    highlightOwnerPlanId = 'month:2025-07'
+  }
+)
 Assert-ContractRejects `
-  -Name 'cross-plan overlap' `
+  -Name 'cross-plan highlight overlap' `
   -InvalidResult $badOverlap `
-  -ExpectedMessagePattern "Asset 'shared-landmark' is selected across multiple plans" `
-  -Plans $plans `
+  -ExpectedMessagePattern "Asset 'shared-landmark' is highlighted across multiple plans" `
+  -Plans $badOverlapPlans `
   -Assets $assets `
   -WinnerEpsilon $QualityEpsilon `
   -PreferredQuality $MinimumPreferredQuality
@@ -640,9 +717,11 @@ $negativeControlsPassed++
 $badHardReject = Copy-JsonObject -Value $goldenResult
 $badHardRejectPlan = @($badHardReject.plans | Where-Object { $_.planId -eq 'trip:fixture-roadtrip' })[0]
 $badHardRejectDecision = @($badHardRejectPlan.decisions | Where-Object { $_.assetId -eq 't-day2-corrupt' })[0]
-$badHardRejectDecision.status = 'selected'
+$badHardRejectDecision.highlightStatus = 'highlighted'
 $badHardRejectDecision.reason = 'incorrect-high-score-winner'
-$badHardRejectPlan.selectedAssetIds = @($badHardRejectPlan.selectedAssetIds) + @('t-day2-corrupt')
+$badHardRejectPlan.highlightAssetIds = @(
+  $badHardRejectPlan.highlightAssetIds
+) + @('t-day2-corrupt')
 Assert-ContractRejects `
   -Name 'hard reject safety' `
   -InvalidResult $badHardReject `
@@ -710,7 +789,7 @@ if (-not [string]::IsNullOrWhiteSpace($RunnerScript)) {
       -WinnerEpsilon $QualityEpsilon `
       -PreferredQuality $MinimumPreferredQuality
     Assert-Equal $baseRunnerMetrics.idSignature $goldenMetrics.idSignature `
-      'Runner base selection does not match the golden contract fixture.'
+      'Runner base membership or highlights do not match the golden contract fixture.'
 
     for ($run = 1; $run -le $ShuffleRuns; $run++) {
       $shuffledPlans = Copy-JsonObject $plans
@@ -810,13 +889,14 @@ Write-Host ''
 Write-Host 'Visual curation contract: PASS'
 Write-Host "  Plans: $($candidateMetrics.planCount)"
 Write-Host "  Candidates audited: $($candidateMetrics.candidateCount)"
-Write-Host "  Selected: $($candidateMetrics.selectedCount)"
-Write-Host "  Rejected: $($candidateMetrics.rejectedCount)"
-Write-Host "  Manual-review days: $($candidateMetrics.manualReviewDayCount)"
-Write-Host "  Minimum large-cluster compression: $($candidateMetrics.minimumLargeClusterCompression)"
-Write-Host '  Cross-plan raw/content overlap: 0'
+Write-Host "  Album members: $($candidateMetrics.albumMemberCount)"
+Write-Host "  Highlights: $($candidateMetrics.highlightCount)"
+Write-Host "  Not highlighted: $($candidateMetrics.notHighlightedCount)"
+Write-Host "  Highlight-review days: $($candidateMetrics.highlightReviewDayCount)"
+Write-Host "  Minimum large-cluster highlight compression: $($candidateMetrics.minimumLargeClusterHighlightCompression)"
+Write-Host '  Cross-plan highlight raw/content overlap: 0'
 Write-Host '  Immich API writes: 0'
-Write-Host "  Negative controls rejected: $negativeControlsPassed/6"
+Write-Host "  Negative controls rejected: $negativeControlsPassed/7"
 if (-not [string]::IsNullOrWhiteSpace($RunnerScript)) {
   Write-Host "  Input-order invariance runs: $invarianceRunsPassed/$ShuffleRuns"
   Write-Host "  ID/filename rename invariance: $renameInvariancePassed"

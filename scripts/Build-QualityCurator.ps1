@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-  [string]$Image = 'immich-albumai-curator:0.1.0',
+  [string]$Image = 'immich-albumai-curator:0.2.0',
 
   [string]$SourceDir = (Join-Path (Split-Path $PSScriptRoot -Parent) 'src\quality-curator'),
 

@@ -212,6 +212,71 @@ function Assert-AssetMembership {
 
 $results = [Collections.Generic.List[object]]::new()
 
+# Album membership is a planner invariant, not a quality-curation decision.
+# Exercise the production helper directly from the no-I/O function section.
+Assert-True `
+  ($null -ne (Get-Command New-AlbumMembership -ErrorAction SilentlyContinue)) `
+  'planner membership: production does not expose New-AlbumMembership.'
+
+$tripCandidateIds = @('trip-asset-a', 'trip-asset-b', 'trip-asset-c')
+$tripMembership = New-AlbumMembership `
+  -Kind 'trip' `
+  -CandidateAssetIds $tripCandidateIds
+Assert-Equal ([string]$tripMembership.policy) 'all-trip-candidates' `
+  'trip membership: wrong membership policy.'
+Assert-Equal ([bool]$tripMembership.qualityFilteringAllowed) $false `
+  'trip membership: quality filtering must be disabled.'
+Assert-Equal ([int]$tripMembership.count) $tripCandidateIds.Count `
+  'trip membership: count must equal the candidate count.'
+Assert-Equal @($tripMembership.assetIds | Sort-Object -Unique).Count $tripCandidateIds.Count `
+  'trip membership: asset IDs must be unique.'
+Assert-Equal `
+  (@($tripMembership.assetIds | Sort-Object) -join '|') `
+  (@($tripCandidateIds | Sort-Object) -join '|') `
+  'trip membership: every candidate ID must be present.'
+$results.Add([pscustomobject]@{ scenario = 'all trip candidates are album members'; result = 'pass' })
+
+$monthlyCandidateIds = @('month-asset-a', 'month-asset-b', 'month-asset-c', 'month-asset-d')
+$monthlyMembership = New-AlbumMembership `
+  -Kind 'monthly-family' `
+  -CandidateAssetIds $monthlyCandidateIds
+Assert-Equal ([string]$monthlyMembership.policy) 'all-planner-candidates' `
+  'monthly membership: wrong membership policy.'
+Assert-Equal ([bool]$monthlyMembership.qualityFilteringAllowed) $false `
+  'monthly membership: quality filtering must be disabled.'
+Assert-Equal ([int]$monthlyMembership.count) $monthlyCandidateIds.Count `
+  'monthly membership: count must equal the candidate count.'
+Assert-Equal @($monthlyMembership.assetIds | Sort-Object -Unique).Count $monthlyCandidateIds.Count `
+  'monthly membership: asset IDs must be unique.'
+Assert-Equal `
+  (@($monthlyMembership.assetIds | Sort-Object) -join '|') `
+  (@($monthlyCandidateIds | Sort-Object) -join '|') `
+  'monthly membership: every candidate ID must be present.'
+$results.Add([pscustomobject]@{ scenario = 'all monthly candidates are album members'; result = 'pass' })
+
+$invalidMembershipRejected = $false
+try {
+  $null = New-AlbumMembership `
+    -Kind 'trip' `
+    -CandidateAssetIds @('duplicate-asset', 'duplicate-asset')
+} catch {
+  $invalidMembershipRejected = $true
+}
+Assert-True $invalidMembershipRejected `
+  'planner membership: duplicate candidate IDs must be rejected instead of silently reducing membership.'
+
+$blankMembershipRejected = $false
+try {
+  $null = New-AlbumMembership `
+    -Kind 'monthly-family' `
+    -CandidateAssetIds @('valid-asset', '  ')
+} catch {
+  $blankMembershipRejected = $true
+}
+Assert-True $blankMembershipRejected `
+  'planner membership: blank candidate IDs must be rejected instead of silently reducing membership.'
+$results.Add([pscustomobject]@{ scenario = 'invalid membership cannot shrink candidates'; result = 'pass' })
+
 # The helper must actually own the production event selection.  These narrow
 # wiring checks prevent a future refactor from leaving the bounded helper dead
 # while participant inference silently returns to an unbounded interval.
@@ -242,6 +307,12 @@ Assert-True `
 Assert-True `
   ([regex]::IsMatch($plannerSource, '\$seenAssetIds\.Add\(\[string\]\$asset\.id\)')) `
   'planner wiring: metadata pages are not deduplicated by asset ID.'
+Assert-True `
+  ([regex]::IsMatch($plannerSource, 'albumMembership\s*=\s*New-AlbumMembership\s+-Kind\s+''trip''\s+-CandidateAssetIds\s+\$candidateIds')) `
+  'planner wiring: trip plans do not bind album membership to every trip candidate.'
+Assert-True `
+  ([regex]::IsMatch($plannerSource, 'albumMembership\s*=\s*New-AlbumMembership\s+-Kind\s+''monthly-family''\s+-CandidateAssetIds\s+\$monthlyCandidateIds')) `
+  'planner wiring: monthly plans do not bind album membership to every planner candidate.'
 $results.Add([pscustomobject]@{ scenario = 'production event-window wiring'; result = 'pass' })
 
 # 0. Return confirmation must consider the complete bounded home window, not

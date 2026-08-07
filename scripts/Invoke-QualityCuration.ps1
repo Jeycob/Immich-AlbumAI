@@ -14,7 +14,7 @@ param(
   [ValidateSet('cuda', 'cpu')]
   [string]$Device = 'cuda',
 
-  [string]$Image = 'immich-albumai-curator:0.1.0',
+  [string]$Image = 'immich-albumai-curator:0.2.0',
 
   [string]$Workspace = (Join-Path $env:USERPROFILE 'Immich-AlbumAI-data'),
 
@@ -144,7 +144,7 @@ if ($MockModels) {
 try {
   $apiKey | & docker @dockerArgs
   if ($LASTEXITCODE -ne 0) {
-    throw "Quality curation failed with exit code $LASTEXITCODE."
+    throw "Quality recommendation run failed with exit code $LASTEXITCODE."
   }
 } finally {
   $apiKey = $null
