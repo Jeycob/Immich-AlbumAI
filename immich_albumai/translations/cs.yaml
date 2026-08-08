@@ -1,0 +1,141 @@
+configuration:
+  immich:
+    name: Připojení k Immich
+    description: Připojení k API Immich a omezení zátěže při čtení knihovny.
+    fields:
+      api_url:
+        name: URL API
+        description: Dosažitelná základní URL Immich včetně /api.
+      api_key:
+        name: Klíč API
+        description: Klíč Immich s nejmenšími oprávněními potřebnými pro zvolený režim alb.
+      page_size:
+        name: Velikost stránky
+        description: Nejvyšší počet položek načtených z Immich v jednom požadavku.
+      page_delay_milliseconds:
+        name: Prodleva mezi stránkami
+        description: Prodleva v milisekundách mezi požadavky, která snižuje zatížení hostitele.
+      request_timeout_seconds:
+        name: Časový limit požadavku
+        description: Časový limit jednoho požadavku na API Immich v sekundách.
+  scheduler:
+    name: Plán běhu na pozadí
+    description: Nastavení kontrol, odkladu plánování, úplných skenů, synchronizace a opakování.
+    fields:
+      poll_interval_minutes:
+        name: Interval kontroly
+        description: Počet minut mezi přírůstkovými kontrolami metadat.
+      incremental_overlap_minutes:
+        name: Překryv kontroly
+        description: Počet minut znovu načtených před uloženým kurzorem kvůli změnám na hranici.
+      debounce_minutes:
+        name: Odklad plánování
+        description: Doba klidu v minutách po změnách před přepočtem plánů.
+      maximum_debounce_minutes:
+        name: Nejdelší odklad
+        description: Nejdelší doba v minutách, po kterou může pokračující nahrávání odkládat plánování; nesmí být kratší než Odklad plánování.
+      full_scan_interval_hours:
+        name: Interval úplného skenu
+        description: Počet hodin mezi úplnými skeny, které zachytí opravy GPS, data a osob.
+      reconciliation_interval_hours:
+        name: Interval synchronizace
+        description: Počet hodin mezi kontrolami spravovaných alb proti uloženému plánu.
+      retry_interval_minutes:
+        name: Interval opakování
+        description: Základní počet minut před opakováním neúspěšné synchronizace.
+  albums:
+    name: Bezpečnost alb
+    description: Volba režimu zápisu, označení vlastnictví, velikosti dávek a limitů odebrání.
+    fields:
+      mode:
+        name: Režim
+        description: Ponechte dry-run, dokud neověříte plány a navrhované změny.
+      marker_prefix:
+        name: Značka vlastnictví
+        description: Značka v popisu spravovaných alb; po povolení zápisu ji neměňte.
+      add_batch_size:
+        name: Velikost dávky přidání
+        description: Nejvyšší počet položek v jednom požadavku na přidání do alba.
+      remove_batch_size:
+        name: Velikost dávky odebrání
+        description: Nejvyšší počet položek v jednom požadavku na odebrání z alba.
+      maximum_removals_per_run:
+        name: Nejvyšší počet odebrání
+        description: Celkový limit odebrání za jeden cyklus v režimu managed-sync.
+      maximum_removal_fraction:
+        name: Nejvyšší podíl odebrání
+        description: Limit podílu odebrání z jednoho zdroje v rozsahu 0 až 1.
+  planning:
+    name: Výstup plánování
+    description: Nastavení neúplného měsíce a uchovávání výsledků běhů.
+    fields:
+      include_current_month:
+        name: Zahrnout aktuální měsíc
+        description: Vytvořit měsíční plán ještě před skončením aktuálního měsíce.
+      run_retention_count:
+        name: Uchovávané běhy
+        description: Počet úspěšných neměnných výsledků plánování, které se mají uchovat.
+  home:
+    name: Domácí oblast
+    description: Země a místa, která se mají považovat za domov.
+    fields:
+      countries:
+        name: Domácí země
+        description: Nejméně jeden název země odpovídající geokódovaným metadatům Immich.
+      radius_km:
+        name: Poloměr domova
+        description: Poloměr v kilometrech kolem odvozeného hlavního domácího bodu.
+      city_exceptions:
+        name: Další domácí města
+        description: Další místa, každé ve tvaru Země|Město.
+  family:
+    name: Skupiny osob
+    description: Zadejte jména přesně podle přehledu Osoby v Immich.
+    fields:
+      core:
+        name: Nejbližší rodina
+        description: Osoby používané pro rozpoznání rodinných cest a měsíční rodinné výběry.
+      extended:
+        name: Širší rodina
+        description: Volitelné osoby širší rodiny pro seskupování a diagnostiku.
+      friends:
+        name: Přátelé
+        description: Volitelná jména přátel pro seskupování a diagnostiku.
+  trip_policy:
+    name: Pravidla cest a měsíců
+    description: Prahy důkazů a chování cestovních plánů vůči měsíčním albům.
+    fields:
+      minimum_gps_assets:
+        name: Nejméně položek s GPS
+        description: Nejméně souvislých GPS důkazů potřebných pro kandidátní cestu.
+      minimum_span_hours:
+        name: Nejkratší délka cesty
+        description: Nejkratší délka zahraniční události v hodinách.
+      foreign_day_trip_maximum_hours:
+        name: Nejdelší jednodenní výlet
+        description: Nejdelší zahraniční událost v hodinách klasifikovaná jako jednodenní výlet.
+      suppress_monthly_for_family_foreign_trip:
+        name: Potlačit měsíc rodinnou cestou
+        description: Nahradit měsíční plán, pokud v měsíci proběhla odpovídající zahraniční rodinná cesta.
+      suppress_monthly_day_trips:
+        name: Potlačit měsíc jednodenním výletem
+        description: Povolit krátkým zahraničním výletům nahrazení měsíčního alba.
+      create_album_for_day_trips:
+        name: Vytvářet alba jednodenních výletů
+        description: Vytvořit samostatné plány jednodenních výletů místo jejich ponechání pouze v měsíčním albu.
+      carry_suppressed_monthly_candidates_forward:
+        name: Přenést položky dál
+        description: Přenést necestovní měsíční kandidáty po potlačení do dalšího vhodného měsíčního plánu.
+      minimum_monthly_assets:
+        name: Nejméně měsíčních položek
+        description: Nejmenší počet kandidátů potřebný pro měsíční rodinný plán.
+  runtime:
+    name: Zatížení hostitele
+    description: Snížení priority procesoru a disku pro řadič běžící na pozadí.
+    fields:
+      nice_level:
+        name: Priorita CPU
+        description: Unixová hodnota nice od 0 do 19; vyšší číslo upřednostní ostatní aplikace.
+      ionice_idle:
+        name: Nečinná priorita I/O
+        description: Pokud to hostitel podporuje, požádat o nejnižší prioritu diskových operací.

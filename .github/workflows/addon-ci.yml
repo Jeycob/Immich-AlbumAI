@@ -1,0 +1,190 @@
+name: Home Assistant app CI
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  app-image:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read Home Assistant app metadata
+        id: app_info
+        uses: home-assistant/actions/helpers/info@master
+        with:
+          path: ./immich_albumai
+
+      - name: Run the official Home Assistant app linter
+        uses: frenck/action-addon-linter@v2.21
+        with:
+          path: ./immich_albumai
+
+      - name: Test the Home Assistant options adapter
+        run: python3 -m unittest tests.service.test_addon_options -v
+
+      - name: Validate repository metadata
+        env:
+          APP_ARCHITECTURES: ${{ steps.app_info.outputs.architectures }}
+          APP_IMAGE: ${{ steps.app_info.outputs.image }}
+          APP_VERSION: ${{ steps.app_info.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${APP_IMAGE}" = ghcr.io/jeycob/immich-albumai-addon
+          jq -e 'length == 1 and .[0] == "amd64"' <<< "${APP_ARCHITECTURES}" >/dev/null
+          if [[ ! "${APP_VERSION}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "The app version is not a valid container tag."
+            exit 1
+          fi
+          grep -Fx 'host_network: false' immich_albumai/config.yaml
+          grep -Fx 'ingress: true' immich_albumai/config.yaml
+          grep -Fx 'watchdog: http://[HOST]:[PORT:8090]/healthz' immich_albumai/config.yaml
+          if grep -Eq '^(ports|docker_api|hassio_api|homeassistant_api|privileged):' immich_albumai/config.yaml; then
+            echo "The app must not request host ports, privileged access, or control APIs."
+            exit 1
+          fi
+
+      - name: Build the Home Assistant app image
+        env:
+          APP_VERSION: ${{ steps.app_info.outputs.version }}
+        run: |
+          docker build \
+            --file immich_albumai/Dockerfile \
+            --build-arg "BUILD_VERSION=${APP_VERSION}" \
+            --build-arg BUILD_ARCH=amd64 \
+            --tag immich-albumai-addon:ci \
+            .
+
+      - name: Verify image labels and runtime dependencies
+        env:
+          APP_VERSION: ${{ steps.app_info.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect immich-albumai-addon:ci --format '{{index .Config.Labels "io.hass.type"}}')" = app
+          test "$(docker image inspect immich-albumai-addon:ci --format '{{index .Config.Labels "io.hass.arch"}}')" = amd64
+          test "$(docker image inspect immich-albumai-addon:ci --format '{{index .Config.Labels "io.hass.version"}}')" = "${APP_VERSION}"
+          docker run --rm --entrypoint pwsh immich-albumai-addon:ci \
+            -NoLogo -NoProfile -NonInteractive \
+            -Command 'if ($PSVersionTable.PSVersion.Major -lt 7) { exit 1 }'
+          docker run --rm --entrypoint python3 immich-albumai-addon:ci \
+            -c 'import albumai_service, albumai_service.addon_options'
+
+      - name: Verify option translation and secret handling
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          chmod 0777 "$work"
+          mkdir "$work/runtime" "$work/data"
+          chmod 0777 "$work/runtime" "$work/data"
+          docker run --rm \
+            --volume "$PWD/tests/container/addon-options.json:/data/options.json:ro" \
+            --volume "$work/runtime:/run/albumai" \
+            --volume "$work/data:/data/albumai" \
+            --entrypoint python3 immich-albumai-addon:ci \
+            -m albumai_service.addon_entrypoint --prepare-only \
+            | tee "$work/prepare.log"
+          grep -q '"event": "addon-config-ready"' "$work/prepare.log"
+          set +e
+          grep -F 'ci-only-fake-immich-api-key' "$work/prepare.log" >/dev/null
+          grep_status=$?
+          set -e
+          if [[ "$grep_status" -eq 0 ]]; then
+            echo "The API key escaped the dedicated secret file."
+            exit 1
+          fi
+          if [[ "$grep_status" -ne 1 ]]; then
+            echo "Unable to inspect the preparation log for secret leakage."
+            exit "$grep_status"
+          fi
+          docker run --rm --user 10001:10001 \
+            --volume "$work/runtime:/runtime:ro" \
+            --entrypoint python3 immich-albumai-addon:ci -c '
+          import json
+          import stat
+          from pathlib import Path
+
+          runtime = Path("/runtime")
+          secret = "ci-only-fake-immich-api-key"
+          generated = [
+              runtime / "service.json",
+              runtime / "event-engine.json",
+              runtime / "family-groups.json",
+          ]
+          for path in generated:
+              assert secret not in path.read_text(encoding="utf-8")
+              assert stat.S_IMODE(path.stat().st_mode) == 0o400
+              assert path.stat().st_uid == 10001
+          secret_path = runtime / "immich_api_key"
+          assert stat.S_IMODE(secret_path.stat().st_mode) == 0o400
+          assert secret_path.stat().st_uid == 10001
+          assert secret_path.read_text(encoding="utf-8").rstrip("\n") == secret
+          value = json.loads((runtime / "service.json").read_text(encoding="utf-8"))
+          assert value["immich"]["apiKeyFile"] == "/run/albumai/immich_api_key"
+          assert value["albums"]["mode"] == "dry-run"
+          assert value["dataDirectory"] == "/data/albumai"
+          '
+
+      - name: Verify the long-running controller drops privileges
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          chmod 0777 "$work"
+          mkdir "$work/runtime" "$work/data"
+          chmod 0777 "$work/runtime" "$work/data"
+          docker run --detach --name albumai-addon-smoke \
+            --volume "$PWD/tests/container/addon-options.json:/data/options.json:ro" \
+            --volume "$work/runtime:/run/albumai" \
+            --volume "$work/data:/data/albumai" \
+            immich-albumai-addon:ci
+          trap 'docker rm --force albumai-addon-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 20); do
+            if docker exec albumai-addon-smoke python3 -c \
+              "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2).read()"; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec albumai-addon-smoke python3 -c \
+            "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=2).read()"
+          docker exec albumai-addon-smoke sh -c '
+            found=0
+            for process in /proc/[0-9]*; do
+              command=$(tr "\000" " " < "$process/cmdline" 2>/dev/null || true)
+              case "$command" in
+                *"python3 -m albumai_service"*)
+                  uid=$(awk "/^Uid:/{print \$2}" "$process/status")
+                  test "$uid" = 10001
+                  found=1
+                  ;;
+              esac
+            done
+            test "$found" = 1
+          '
+          if docker inspect albumai-addon-smoke --format '{{range .Config.Env}}{{println .}}{{end}}' \
+            | grep -F 'ci-only-fake-immich-api-key'; then
+            echo "The API key must not be present in the container environment."
+            exit 1
+          fi
+          if docker logs albumai-addon-smoke 2>&1 | grep -F 'ci-only-fake-immich-api-key'; then
+            echo "The API key must not be present in container logs."
+            exit 1
+          fi
+          docker stop --time 15 albumai-addon-smoke
+          docker rm albumai-addon-smoke
+          trap - EXIT

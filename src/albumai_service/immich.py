@@ -96,7 +96,11 @@ class ImmichClient:
                     raw = response.read()
                     return json.loads(raw.decode("utf-8")) if raw else None
             except urllib.error.HTTPError as exc:
-                response_text = exc.read().decode("utf-8", errors="replace")
+                # Response bodies can contain filenames, locations, person
+                # names, or upstream debug details. They are deliberately not
+                # propagated into controller exceptions because those are
+                # written to Home Assistant/Docker logs.
+                exc.read()
                 retryable = exc.code in {408, 425, 429, 500, 502, 503, 504}
                 if retry_safe and retryable and attempt + 1 < attempts:
                     retry_after = (
@@ -109,7 +113,7 @@ class ImmichClient:
                     self._sleep(min(60.0, delay) + random.random() * 0.25)
                     continue
                 raise ImmichApiError(
-                    f"Immich {method} {path} failed with HTTP {exc.code}: {response_text[:500]}",
+                    f"Immich {method} {path} failed with HTTP {exc.code}",
                     status=exc.code,
                     uncertain=not retry_safe and retryable,
                 ) from exc

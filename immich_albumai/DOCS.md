@@ -1,0 +1,178 @@
+# Immich AlbumAI app documentation
+
+## What this app does
+
+This app runs the Immich AlbumAI controller continuously on Home Assistant OS. The controller reads Immich metadata, maintains a local incremental snapshot, detects trips and family-month candidates, and reconciles album membership according to the selected safety mode.
+
+The app is experimental. Start with `dry-run`, inspect at least one completed planning cycle, and enable writes only after the plans and diagnostics match your library.
+
+Immich AlbumAI never deletes albums, original assets, or files. `managed-sync` can remove an asset only from a controller-managed album, only when that asset was previously recorded as controller-added, and only within the configured removal limits. User-added album members are preserved.
+
+## Before installation
+
+You need:
+
+- Home Assistant OS on an `amd64` machine;
+- an Immich v3 server reachable from the Home Assistant app network;
+- an Immich API key for the user whose library will be managed.
+
+Use the least-privileged API key suitable for the mode:
+
+- `disabled` and `dry-run`: user/server, metadata search, people, and album read access;
+- `add-only`: the read permissions plus album creation and asset addition;
+- `managed-sync`: the preceding permissions plus removal of assets from albums.
+
+Album deletion and original-asset mutation permissions are not required. The Immich URL must include `/api`, for example `http://192.168.1.20:2283/api`. Do not use `localhost` unless Immich actually runs inside this same app container.
+
+## Installation
+
+1. In Home Assistant, open **Settings > Apps > App store**.
+2. Open the app-store menu, choose **Repositories**, and add `https://github.com/Jeycob/Immich-AlbumAI`.
+3. Install **Immich AlbumAI**.
+4. Open its **Configuration** tab, replace the example Immich URL, enter the API key, and set the family and home values for your library.
+5. Keep `albums.mode` set to `dry-run`, save, and start the app.
+6. Enable the app's **Watchdog** toggle so Home Assistant can restart it after a failed health check.
+7. Watch the **Log** tab until the first scan and debounced planning cycle finish. Open the app UI to inspect `/status` through Home Assistant ingress.
+
+The first scan reads the complete Immich library and is the longest operation. Subsequent polls are incremental; the full scan still runs periodically to detect metadata, GPS, date, and recognized-person corrections that may not advance Immich's asset update cursor.
+
+## Configuration reference
+
+### `immich`
+
+- `api_url`: reachable Immich API base URL, including `/api`.
+- `api_key`: secret Immich API key. Home Assistant masks this password field. The app writes it only to a protected runtime file and does not include it in logs.
+- `page_size`: assets requested per page. The low-impact default is `500`.
+- `page_delay_milliseconds`: delay between page requests. Increase it if scanning competes with other services.
+- `request_timeout_seconds`: timeout for one Immich API request.
+
+### `scheduler`
+
+- `poll_interval_minutes`: interval between incremental checks.
+- `incremental_overlap_minutes`: overlap applied to the incremental cursor so boundary updates are not missed.
+- `debounce_minutes`: quiet period after a detected change before plans are rebuilt.
+- `maximum_debounce_minutes`: maximum time planning can be postponed while uploads continue.
+- `full_scan_interval_hours`: interval between complete metadata scans.
+- `reconciliation_interval_hours`: interval for checking managed-album drift against the persisted plan without rerunning the planners.
+- `retry_interval_minutes`: base retry delay after a failed reconciliation. Later failures use bounded exponential backoff.
+
+The defaults poll every 30 minutes, delay each API page by 500 ms, debounce uploads for 45 minutes, and run full scan and reconciliation work once per day.
+
+`maximum_debounce_minutes` must be greater than or equal to `debounce_minutes`.
+
+### `albums`
+
+- `mode`: safety mode described below. Default: `dry-run`.
+- `marker_prefix`: ownership marker stored in controller-managed album descriptions. Treat it as immutable after enabling writes.
+- `add_batch_size`: maximum asset IDs in one add request.
+- `remove_batch_size`: maximum asset IDs in one removal request.
+- `maximum_removals_per_run`: absolute safety ceiling for one reconciliation cycle. Use `add-only` or `dry-run` when album-member removals must be disabled.
+- `maximum_removal_fraction`: per-source fractional removal ceiling from `0` to `1`.
+
+Modes:
+
+- `disabled`: scan and status service remain available, but planning reconciliation is disabled.
+- `dry-run`: calculate and log intended album operations without modifying Immich.
+- `add-only`: create controller-managed albums and add missing assets, but never remove album membership.
+- `managed-sync`: add missing planned assets and remove only safely tracked, controller-added memberships that no longer belong in the current plan.
+
+The controller never adopts an unmarked existing album solely because its name matches a plan.
+
+### `planning`
+
+- `include_current_month`: include the incomplete current month in monthly-family planning. Disabled by default.
+- `run_retention_count`: number of successfully published immutable planning-run directories retained in app data.
+
+### `home`
+
+- `countries`: country names treated as home. Values must match Immich reverse-geocoding metadata.
+- `radius_km`: radius used when inferring the primary home cluster from library GPS points.
+- `city_exceptions`: additional home locations in `Country|City` form, one entry per location. Example: `Poland|Example City`. Keep personal locations in Home Assistant configuration, not in public issue reports.
+
+At least one home country is required.
+
+### `family`
+
+- `core`: Immich person names used to classify family travel and select monthly-family candidates.
+- `extended`: optional extended-family person names retained for future grouping and diagnostics.
+- `friends`: optional friend person names retained for future grouping and diagnostics.
+
+Names must match the names shown in Immich's People view exactly. Empty groups are allowed. Do not add the same person to multiple groups.
+
+### `trip_policy`
+
+- `minimum_gps_assets`: minimum coherent GPS evidence for a trip candidate.
+- `minimum_span_hours`: minimum foreign-event span.
+- `foreign_day_trip_maximum_hours`: maximum duration classified as a day trip.
+- `suppress_monthly_for_family_foreign_trip`: suppress a monthly album when a qualifying family trip replaces it.
+- `suppress_monthly_day_trips`: allow day trips to suppress monthly albums. Disabled by default.
+- `create_album_for_day_trips`: create separate day-trip album plans. Disabled by default so ordinary day trips remain in the monthly album.
+- `carry_suppressed_monthly_candidates_forward`: carry non-trip monthly candidates into the next eligible month.
+- `minimum_monthly_assets`: minimum candidate count for a monthly-family plan.
+
+Travel classification is evidence-based. The detector uses coherent GPS routes, time boundaries, recognized people, and provenance checks to ignore likely received media and GPS/time outliers; it does not depend on filename exceptions.
+
+### `runtime`
+
+- `nice_level`: Unix process niceness from `0` to `19`; larger values yield more CPU time to other Home Assistant workloads. Default: `10`.
+- `ionice_idle`: request idle-class disk scheduling when the host supports it. Enabled by default.
+
+These controls complement the scheduler and page delay. A higher nice value does not make a full scan faster; it makes the controller more willing to wait behind more important services.
+
+## Logs and status
+
+The app writes controller activity, counts, scheduling decisions, reconciliation previews, retries, and failures to standard output. Home Assistant collects these messages in the app's **Log** tab. Secrets are redacted.
+
+Use **Open Web UI** to view the read-only JSON status endpoint. Important fields include health state, scan timestamps, pending planning state, last plan, last reconciliation, and the most recent error. When the app's Watchdog toggle is enabled, the Supervisor checks `/healthz` and can restart the app if the controller stops responding.
+
+Normal idle operation is intentionally quiet. A lack of asset-change messages between polls does not mean the app has stopped.
+
+## Persistent data and backups
+
+Home Assistant mounts the app's private `/data` directory automatically. It contains the SQLite controller state, current metadata snapshot, immutable planning runs, ownership mappings, and the operation journal. App backups use cold mode so this state is captured consistently.
+
+The API key is not stored in planning reports. Treat every Home Assistant backup as sensitive because the Supervisor backup includes app options and persistent state. Protect backups with encryption and do not publish logs or diagnostics without reviewing them for person and location metadata.
+
+Uninstalling the app with its data-removal option, or restoring an older app backup, can remove or roll back ownership tracking. Return to `dry-run` after a restore and review the next reconciliation before enabling writes again.
+
+## GPU and remote AI host
+
+The AlbumAI controller in this app is CPU-only and does not need a GPU host. It consumes metadata already stored by Immich, including recognized-person information produced by Immich Machine Learning.
+
+If Immich uses a powerful remote machine-learning host, configure that endpoint in **Immich Administration > Machine Learning Settings**. For example, `http://gpu-host.local:3003` is an Immich Machine Learning backend; it is not an AlbumAI endpoint and therefore does not belong in this app's configuration. The app continues to scan and plan when that machine is off, using metadata already committed to Immich.
+
+The optional visual-quality curator is not part of this first Home Assistant app release. Quality scoring remains advisory and cannot narrow album membership.
+
+## Safe rollout
+
+1. Complete a full scan and one planning cycle in `dry-run`.
+2. Review trip boundaries, participant classification, generated names, candidate counts, and planned operations in the logs and status data.
+3. Correct Immich dates, GPS, or person assignments where necessary and wait for the next full scan.
+4. Use `add-only` if you want a cautious first write-enabled phase.
+5. Enable `managed-sync` only after the ownership marker and safety limits are understood.
+
+Changing an asset's date, GPS location, or recognized people can move it between future plans. The daily full scan detects such corrections, and reconciliation then updates only controller-managed membership according to the selected mode.
+
+## Troubleshooting
+
+### The app cannot reach Immich
+
+Confirm that `immich.api_url` includes `/api` and is reachable from the Home Assistant host. Do not use the browser-only ingress URL for Immich. Check firewall rules between Home Assistant and the Immich host.
+
+### The API returns `401` or `403`
+
+Create a new Immich API key for the correct user and grant only the permissions required for the selected mode. Save the configuration and restart the app.
+
+### No family albums are planned
+
+Verify that `family.core` names exactly match named Immich people, face-recognition jobs have finished, and the selected period contains enough candidates for `trip_policy.minimum_monthly_assets`.
+
+### A GPS or date correction is not visible yet
+
+Incremental polling cannot reliably observe every metadata correction. Wait for the next `scheduler.full_scan_interval_hours` cycle or restart the app only if the logs show an actual failure. Repeated restarts do not make planning safer.
+
+### Home Assistant is busy during the first scan
+
+Increase `immich.page_delay_milliseconds`, reduce `immich.page_size`, increase `scheduler.poll_interval_minutes`, or raise `runtime.nice_level`. Keep daily full scans enabled because they are required for correctness.
+
+Support and source: <https://github.com/Jeycob/Immich-AlbumAI>

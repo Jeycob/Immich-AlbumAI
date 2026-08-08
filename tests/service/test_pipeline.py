@@ -4,23 +4,91 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import call, patch
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 
 from albumai_service.pipeline import (  # noqa: E402
+    PipelineCancelledError,
     STAGING_MARKER_NAME,
     STAGING_SCHEMA_VERSION,
     PlanningPipeline,
 )
+from albumai_service import pipeline as pipeline_module  # noqa: E402
 from albumai_service.identity import AmbiguousPlanIdentity  # noqa: E402
 from albumai_service.state import SNAPSHOT_SCHEMA_VERSION  # noqa: E402
+
+
+class ImmediateProcess:
+    def __init__(self, command: list[str]) -> None:
+        self.args = command
+        self.returncode: int | None = 0
+        self.stdout = None
+        self.stderr = None
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        return "ok", ""
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
+class BlockingProcess:
+    def __init__(
+        self,
+        command: list[str],
+        cancel_event: threading.Event,
+        *,
+        ignore_terminate: bool,
+    ) -> None:
+        self.args = command
+        self.cancel_event = cancel_event
+        self.ignore_terminate = ignore_terminate
+        self.returncode: int | None = None
+        self.pid = 4242
+        self.stdout = None
+        self.stderr = None
+        self.terminated = False
+        self.killed = False
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        if self.killed or (self.terminated and not self.ignore_terminate):
+            return "partial planner output", ""
+        self.cancel_event.set()
+        raise subprocess.TimeoutExpired(
+            self.args,
+            timeout or 0,
+            output="partial planner output",
+            stderr="",
+        )
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if not self.ignore_terminate:
+            self.returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
 
 
 class PlanningPipelineRetentionTests(unittest.TestCase):
@@ -66,7 +134,9 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
 
-    def runner(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+    def process_factory(
+        self, command: list[str], **kwargs: object
+    ) -> ImmediateProcess:
         workspace = Path(str(kwargs["cwd"]))
         script = Path(command[command.index("-File") + 1]).name
         if script == self.find_script.name:
@@ -77,9 +147,14 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
                 json.dumps(self.planner_output),
                 encoding="utf-8",
             )
-        return subprocess.CompletedProcess(command, 0, "ok", "")
+        return ImmediateProcess(command)
 
-    def make_pipeline(self, retention: int = 2) -> PlanningPipeline:
+    def make_pipeline(
+        self,
+        retention: int = 2,
+        **overrides: object,
+    ) -> PlanningPipeline:
+        process_factory = overrides.pop("process_factory", self.process_factory)
         return PlanningPipeline(
             find_script_path=self.find_script,
             plan_script_path=self.plan_script,
@@ -88,8 +163,136 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
             publication_directory=self.publication_directory,
             current_plan_path=self.root / "current" / "album-plan.json",
             run_retention_count=retention,
-            runner=self.runner,
+            process_factory=process_factory,  # type: ignore[arg-type]
+            **overrides,
         )
+
+    def test_shutdown_cancels_running_planner_and_removes_staging(self) -> None:
+        cancel_event = threading.Event()
+        processes: list[BlockingProcess] = []
+
+        def factory(command: list[str], **_kwargs: object) -> BlockingProcess:
+            process = BlockingProcess(
+                command,
+                cancel_event,
+                ignore_terminate=False,
+            )
+            processes.append(process)
+            return process
+
+        pipeline = self.make_pipeline(
+            cancel_event=cancel_event,
+            termination_grace_seconds=0.01,
+            process_factory=factory,
+        )
+
+        with self.assertRaisesRegex(PipelineCancelledError, "service shutdown"):
+            pipeline.run(self.snapshot, run_id="cancelled-run")
+
+        self.assertEqual(len(processes), 1)
+        self.assertTrue(processes[0].terminated)
+        self.assertFalse(processes[0].killed)
+        self.assertFalse((self.publication_directory / "cancelled-run").exists())
+        self.assertFalse(pipeline.current_plan_path.exists())
+        self.assertEqual(list(self.publication_directory.glob(".staging-*")), [])
+
+    def test_shutdown_does_not_start_another_planner_phase(self) -> None:
+        cancel_event = threading.Event()
+        cancel_event.set()
+
+        def factory(
+            _command: list[str], **_kwargs: object
+        ) -> ImmediateProcess:
+            self.fail("A planner process was started after shutdown was requested")
+
+        pipeline = self.make_pipeline(
+            cancel_event=cancel_event,
+            process_factory=factory,
+        )
+
+        with self.assertRaises(PipelineCancelledError):
+            pipeline.run(self.snapshot, run_id="already-cancelled-run")
+
+        self.assertFalse(
+            (self.publication_directory / "already-cancelled-run").exists()
+        )
+        self.assertEqual(list(self.publication_directory.glob(".staging-*")), [])
+
+    def test_shutdown_before_publication_does_not_publish_completed_plan(self) -> None:
+        cancel_event = threading.Event()
+        pipeline = self.make_pipeline(cancel_event=cancel_event)
+        canonicalize = pipeline_module._canonical_plan_bytes
+
+        def cancel_after_validation(plans: list[dict[str, object]]) -> bytes:
+            result = canonicalize(plans)  # type: ignore[arg-type]
+            cancel_event.set()
+            return result
+
+        with patch(
+            "albumai_service.pipeline._canonical_plan_bytes",
+            side_effect=cancel_after_validation,
+        ):
+            with self.assertRaises(PipelineCancelledError):
+                pipeline.run(self.snapshot, run_id="cancel-before-publication")
+
+        self.assertFalse(
+            (self.publication_directory / "cancel-before-publication").exists()
+        )
+        self.assertFalse(pipeline.current_plan_path.exists())
+        self.assertEqual(list(self.publication_directory.glob(".staging-*")), [])
+
+    def test_shutdown_force_kills_planner_after_bounded_grace(self) -> None:
+        cancel_event = threading.Event()
+        processes: list[BlockingProcess] = []
+
+        def factory(command: list[str], **_kwargs: object) -> BlockingProcess:
+            process = BlockingProcess(
+                command,
+                cancel_event,
+                ignore_terminate=True,
+            )
+            processes.append(process)
+            return process
+
+        pipeline = self.make_pipeline(
+            cancel_event=cancel_event,
+            termination_grace_seconds=0.01,
+            process_factory=factory,
+        )
+
+        with self.assertRaises(PipelineCancelledError):
+            pipeline.run(self.snapshot, run_id="force-killed-run")
+
+        self.assertEqual(len(processes), 1)
+        self.assertTrue(processes[0].terminated)
+        self.assertTrue(processes[0].killed)
+        self.assertFalse(
+            (self.publication_directory / "force-killed-run").exists()
+        )
+        self.assertEqual(list(self.publication_directory.glob(".staging-*")), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group behavior")
+    def test_posix_shutdown_signals_the_entire_planner_process_group(self) -> None:
+        cancel_event = threading.Event()
+        process = BlockingProcess(
+            ["pwsh", "planner.ps1"],
+            cancel_event,
+            ignore_terminate=True,
+        )
+        pipeline = self.make_pipeline(termination_grace_seconds=0.01)
+
+        with patch.object(os, "killpg", create=True) as kill_group:
+            pipeline._stop_process(  # noqa: SLF001 - focused process test
+                process,  # type: ignore[arg-type]
+                process_group=True,
+            )
+
+        self.assertEqual(
+            kill_group.call_args_list,
+            [call(process.pid, signal.SIGTERM), call(process.pid, signal.SIGKILL)],
+        )
+        self.assertFalse(process.terminated)
+        self.assertFalse(process.killed)
 
     def test_retention_prunes_only_oldest_managed_published_runs(self) -> None:
         pipeline = self.make_pipeline(retention=2)

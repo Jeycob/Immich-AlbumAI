@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -25,8 +26,14 @@ class HealthState:
 
 
 def start_health_server(state: HealthState, port: int) -> ThreadingHTTPServer:
+    ingress_only = os.environ.get("ALBUMAI_INGRESS_ONLY") == "1"
+    trusted_ingress_clients = {"127.0.0.1", "172.30.32.2"}
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            if ingress_only and self.client_address[0] not in trusted_ingress_clients:
+                self.send_error(403)
+                return
             if self.path not in {"/healthz", "/status"}:
                 self.send_error(404)
                 return

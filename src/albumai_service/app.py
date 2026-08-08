@@ -22,7 +22,7 @@ from .identity import (
     validate_resolved_plans,
 )
 from .immich import ImmichClient
-from .pipeline import PlanningPipeline
+from .pipeline import PipelineCancelledError, PlanningPipeline
 from .reconcile import AlbumReconciler, ReconcileResult
 from .scanner import (
     LAST_FULL_SCAN_KEY,
@@ -186,6 +186,8 @@ class AlbumAiService:
             include_current_month=config.include_current_month,
             run_retention_count=config.planning_run_retention_count,
             timeout_seconds=4 * 60 * 60,
+            cancel_event=self.stop_event,
+            termination_grace_seconds=5,
         )
         self.configuration_digest = _configuration_digest(config, self.repository_root)
 
@@ -919,6 +921,13 @@ class AlbumAiService:
             "service.reconcile-pending",
             "1" if reconciliation_pending else "0",
         )
+        _log(
+            "retry-scheduled",
+            attempt=attempts,
+            retryAt=_timestamp(retry_at),
+            delaySeconds=delay,
+            reconciliationPending=reconciliation_pending,
+        )
         return retry_at
 
     def run(self) -> int:
@@ -1003,7 +1012,9 @@ class AlbumAiService:
             if now >= next_poll:
                 try:
                     full = self._full_scan_due(server, now)
-                    self.health.update(status="scanning", scanType="full" if full else "incremental")
+                    scan_type = "full" if full else "incremental"
+                    self.health.update(status="scanning", scanType=scan_type)
+                    _log("metadata-scan-started", scanType=scan_type)
                     result = self.scanner.scan(full=full, now=now)
                     _log(
                         "metadata-scan-complete",
@@ -1063,6 +1074,7 @@ class AlbumAiService:
                 try:
                     self.health.update(status="planning")
                     if planning_due:
+                        _log("planning-started", reason="metadata-change")
                         current, previous_active, run_id = self._run_planning(server)
                         self._save_reconcile_work(
                             server, current, previous_active
@@ -1083,6 +1095,7 @@ class AlbumAiService:
                         )
                     else:
                         run_id = "reconcile-retry"
+                        _log("reconciliation-retry-started")
                         persisted = self._load_reconcile_work(server)
                         if persisted is None:
                             self._request_fresh_planning(
@@ -1157,6 +1170,12 @@ class AlbumAiService:
                         blockedAlbums=len(blocked),
                         safetyStoppedAlbums=len(safety_stops),
                     )
+                except PipelineCancelledError:
+                    self.health.update(
+                        status="stopping", running=False, lastError=None
+                    )
+                    _log("planning-cancelled", reason="service-shutdown")
+                    break
                 except AmbiguousPlanIdentity as exc:
                     debounce.clear()
                     self._save_debounce(server, debounce)

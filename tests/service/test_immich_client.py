@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import unittest
@@ -247,6 +248,25 @@ class ImmichClientTests(unittest.TestCase):
     def test_metadata_page_size_matches_v3_limit(self) -> None:
         with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
             ImmichClient("https://photos.example/api", "key", page_size=1001)
+
+    def test_http_error_body_is_not_propagated_to_logs(self) -> None:
+        error = urllib.error.HTTPError(
+            "https://photos.example/api/users/me",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b'sensitive filename, person, and location'),
+        )
+        with patch(
+            "albumai_service.immich.urllib.request.urlopen",
+            side_effect=error,
+        ):
+            with self.assertRaises(ImmichApiError) as raised:
+                self.client.get_current_user()
+
+        message = str(raised.exception)
+        self.assertIn("HTTP 403", message)
+        self.assertNotIn("sensitive filename", message)
 
 
 if __name__ == "__main__":

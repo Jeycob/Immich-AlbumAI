@@ -1,0 +1,118 @@
+name: Immich AlbumAI
+version: "0.1.0"
+slug: immich_albumai
+description: Low-impact background planning and safe reconciliation of Immich trip and family albums
+url: https://github.com/Jeycob/Immich-AlbumAI
+arch:
+  - amd64
+image: ghcr.io/jeycob/immich-albumai-addon
+startup: application
+boot: auto
+timeout: 30
+init: false
+stage: experimental
+host_network: false
+ingress: true
+ingress_port: 8090
+ingress_entry: /status
+panel_icon: mdi:image-multiple
+panel_title: Immich AlbumAI
+watchdog: http://[HOST]:[PORT:8090]/healthz
+tmpfs: true
+backup: cold
+options:
+  immich:
+    api_url: http://immich.example.test:2283/api
+    api_key: null
+    page_size: 500
+    page_delay_milliseconds: 500
+    request_timeout_seconds: 120
+  scheduler:
+    poll_interval_minutes: 30
+    incremental_overlap_minutes: 10
+    debounce_minutes: 45
+    maximum_debounce_minutes: 180
+    full_scan_interval_hours: 24
+    reconciliation_interval_hours: 24
+    retry_interval_minutes: 10
+  albums:
+    mode: dry-run
+    marker_prefix: "Immich-AlbumAI managed:v1"
+    add_batch_size: 100
+    remove_batch_size: 50
+    maximum_removals_per_run: 200
+    maximum_removal_fraction: 0.25
+  planning:
+    include_current_month: false
+    run_retention_count: 30
+  home:
+    countries:
+      - Czech Republic
+    radius_km: 12
+    city_exceptions: []
+  family:
+    core: []
+    extended: []
+    friends: []
+  trip_policy:
+    minimum_gps_assets: 3
+    minimum_span_hours: 2
+    foreign_day_trip_maximum_hours: 36
+    suppress_monthly_for_family_foreign_trip: true
+    suppress_monthly_day_trips: false
+    create_album_for_day_trips: false
+    carry_suppressed_monthly_candidates_forward: true
+    minimum_monthly_assets: 15
+  runtime:
+    nice_level: 10
+    ionice_idle: true
+schema:
+  immich:
+    api_url: url
+    api_key: "password(8,)"
+    page_size: "int(10,1000)"
+    page_delay_milliseconds: "int(0,10000)"
+    request_timeout_seconds: "int(10,600)"
+  scheduler:
+    poll_interval_minutes: "int(5,1440)"
+    incremental_overlap_minutes: "int(1,1440)"
+    debounce_minutes: "int(5,1440)"
+    maximum_debounce_minutes: "int(5,10080)"
+    full_scan_interval_hours: "int(1,720)"
+    reconciliation_interval_hours: "int(1,720)"
+    retry_interval_minutes: "int(1,1440)"
+  albums:
+    mode: "list(disabled|dry-run|add-only|managed-sync)"
+    marker_prefix: "str(1,128)"
+    add_batch_size: "int(1,1000)"
+    remove_batch_size: "int(1,1000)"
+    maximum_removals_per_run: "int(1,10000)"
+    maximum_removal_fraction: "float(0,1)"
+  planning:
+    include_current_month: bool
+    run_retention_count: "int(2,365)"
+  home:
+    countries:
+      - "str(1,100)"
+    radius_km: "float(1,100)"
+    city_exceptions:
+      - 'match(^[^|]+[|][^|]+$)'
+  family:
+    core:
+      - "str(1,100)"
+    extended:
+      - "str(1,100)"
+    friends:
+      - "str(1,100)"
+  trip_policy:
+    minimum_gps_assets: "int(1,100)"
+    minimum_span_hours: "float(0,168)"
+    foreign_day_trip_maximum_hours: "float(1,168)"
+    suppress_monthly_for_family_foreign_trip: bool
+    suppress_monthly_day_trips: bool
+    create_album_for_day_trips: bool
+    carry_suppressed_monthly_candidates_forward: bool
+    minimum_monthly_assets: "int(1,10000)"
+  runtime:
+    nice_level: "int(0,19)"
+    ionice_idle: bool

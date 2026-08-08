@@ -1,0 +1,141 @@
+configuration:
+  immich:
+    name: Immich connection
+    description: Connect to the Immich API and pace library reads.
+    fields:
+      api_url:
+        name: API URL
+        description: Reachable Immich base URL including /api.
+      api_key:
+        name: API key
+        description: Least-privileged Immich API key for the selected album mode.
+      page_size:
+        name: Page size
+        description: Maximum assets requested from Immich per page.
+      page_delay_milliseconds:
+        name: Page delay
+        description: Delay in milliseconds between page requests to reduce host load.
+      request_timeout_seconds:
+        name: Request timeout
+        description: Timeout in seconds for one Immich API request.
+  scheduler:
+    name: Background schedule
+    description: Control polling, debounce, full scans, reconciliation, and retries.
+    fields:
+      poll_interval_minutes:
+        name: Poll interval
+        description: Minutes between incremental metadata checks.
+      incremental_overlap_minutes:
+        name: Incremental overlap
+        description: Minutes re-read before the saved cursor to protect boundary updates.
+      debounce_minutes:
+        name: Planning debounce
+        description: Quiet minutes after changes before plans are rebuilt.
+      maximum_debounce_minutes:
+        name: Maximum debounce
+        description: Maximum minutes planning may be postponed while uploads continue; it must not be smaller than Planning debounce.
+      full_scan_interval_hours:
+        name: Full scan interval
+        description: Hours between complete scans that detect GPS, date, and person corrections.
+      reconciliation_interval_hours:
+        name: Reconciliation interval
+        description: Hours between managed-album drift checks using the persisted plan.
+      retry_interval_minutes:
+        name: Retry interval
+        description: Base minutes before retrying failed reconciliation work.
+  albums:
+    name: Album safety
+    description: Select the write mode, ownership marker, batching, and removal limits.
+    fields:
+      mode:
+        name: Mode
+        description: Keep dry-run until generated plans and proposed changes are verified.
+      marker_prefix:
+        name: Ownership marker
+        description: Marker placed in managed album descriptions; do not change it after enabling writes.
+      add_batch_size:
+        name: Add batch size
+        description: Maximum asset IDs in one album-add request.
+      remove_batch_size:
+        name: Remove batch size
+        description: Maximum asset IDs in one album-removal request.
+      maximum_removals_per_run:
+        name: Maximum removals per run
+        description: Global removal ceiling for a managed-sync reconciliation cycle.
+      maximum_removal_fraction:
+        name: Maximum removal fraction
+        description: Per-source removal ceiling from 0 to 1.
+  planning:
+    name: Planning output
+    description: Configure incomplete-month handling and retained run evidence.
+    fields:
+      include_current_month:
+        name: Include current month
+        description: Build a monthly plan before the current month is complete.
+      run_retention_count:
+        name: Retained planning runs
+        description: Number of successfully published immutable planning runs to retain.
+  home:
+    name: Home geography
+    description: Define countries and locations that should be treated as home.
+    fields:
+      countries:
+        name: Home countries
+        description: One or more country names matching Immich reverse-geocoding metadata.
+      radius_km:
+        name: Home radius
+        description: Radius in kilometers around the inferred primary home cluster.
+      city_exceptions:
+        name: Additional home cities
+        description: Additional locations, each written as Country|City.
+  family:
+    name: People groups
+    description: Enter person names exactly as they appear in the Immich People view.
+    fields:
+      core:
+        name: Core family
+        description: People used to classify family trips and monthly-family candidates.
+      extended:
+        name: Extended family
+        description: Optional extended-family people for grouping and diagnostics.
+      friends:
+        name: Friends
+        description: Optional friend names for grouping and diagnostics.
+  trip_policy:
+    name: Trip and monthly policy
+    description: Tune evidence thresholds and how trip plans interact with monthly albums.
+    fields:
+      minimum_gps_assets:
+        name: Minimum GPS assets
+        description: Minimum coherent GPS evidence required for a trip candidate.
+      minimum_span_hours:
+        name: Minimum trip span
+        description: Minimum duration in hours for a foreign event.
+      foreign_day_trip_maximum_hours:
+        name: Day-trip maximum
+        description: Maximum foreign-event duration in hours classified as a day trip.
+      suppress_monthly_for_family_foreign_trip:
+        name: Suppress month for family trip
+        description: Replace a monthly plan when a qualifying family foreign trip covers that month.
+      suppress_monthly_day_trips:
+        name: Let day trips suppress months
+        description: Allow short foreign day trips to replace a monthly album.
+      create_album_for_day_trips:
+        name: Create day-trip albums
+        description: Create separate plans for day trips instead of keeping them only in monthly albums.
+      carry_suppressed_monthly_candidates_forward:
+        name: Carry candidates forward
+        description: Move non-trip monthly candidates into the next eligible monthly plan after suppression.
+      minimum_monthly_assets:
+        name: Minimum monthly assets
+        description: Minimum candidate count required to create a monthly-family plan.
+  runtime:
+    name: Host impact
+    description: Lower CPU and disk scheduling priority for the background controller.
+    fields:
+      nice_level:
+        name: CPU nice level
+        description: Unix niceness from 0 to 19; larger values yield more CPU time to other apps.
+      ionice_idle:
+        name: Idle I/O priority
+        description: Request idle-class disk scheduling when supported by the host.

@@ -1,0 +1,54 @@
+{
+  "immich": {
+    "api_url": "http://immich.example.test:2283/api",
+    "api_key": "ci-only-fake-immich-api-key",
+    "page_size": 500,
+    "page_delay_milliseconds": 500,
+    "request_timeout_seconds": 10
+  },
+  "scheduler": {
+    "poll_interval_minutes": 30,
+    "incremental_overlap_minutes": 10,
+    "debounce_minutes": 45,
+    "maximum_debounce_minutes": 180,
+    "full_scan_interval_hours": 24,
+    "reconciliation_interval_hours": 24,
+    "retry_interval_minutes": 10
+  },
+  "albums": {
+    "mode": "dry-run",
+    "marker_prefix": "Immich-AlbumAI managed:v1",
+    "add_batch_size": 100,
+    "remove_batch_size": 50,
+    "maximum_removals_per_run": 200,
+    "maximum_removal_fraction": 0.25
+  },
+  "planning": {
+    "include_current_month": false,
+    "run_retention_count": 30
+  },
+  "home": {
+    "countries": ["Czech Republic"],
+    "radius_km": 12,
+    "city_exceptions": ["Poland|Example Secondary Home"]
+  },
+  "family": {
+    "core": ["Example Primary User"],
+    "extended": [],
+    "friends": []
+  },
+  "trip_policy": {
+    "minimum_gps_assets": 3,
+    "minimum_span_hours": 2,
+    "foreign_day_trip_maximum_hours": 36,
+    "suppress_monthly_for_family_foreign_trip": true,
+    "suppress_monthly_day_trips": false,
+    "create_album_for_day_trips": false,
+    "carry_suppressed_monthly_candidates_forward": true,
+    "minimum_monthly_assets": 15
+  },
+  "runtime": {
+    "nice_level": 10,
+    "ionice_idle": true
+  }
+}

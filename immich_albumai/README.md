@@ -1,0 +1,20 @@
+# Immich AlbumAI
+
+Immich AlbumAI is an experimental Home Assistant app that runs the project's CPU-only controller as a low-impact background service. It incrementally watches an Immich library, discovers trip and monthly-family album plans, and can safely reconcile those plans into Immich.
+
+The app defaults to `dry-run`. It never deletes albums, original assets, or files. Trip album membership always contains the complete planner-selected trip set; optional visual quality scores are advisory and are not used to remove photos from albums.
+
+## Highlights
+
+- Periodic incremental scans plus a conservative daily full scan.
+- Debounced planning so a phone upload does not trigger repeated heavy work.
+- Structured activity and error messages in the Home Assistant app log.
+- Persistent scan, plan, and reconciliation state in the app's `/data` volume.
+- `disabled`, `dry-run`, `add-only`, and guarded `managed-sync` modes.
+- Read-only status page through Home Assistant ingress and Supervisor watchdog support.
+- No host networking, privileged access, Docker socket, or Home Assistant API access.
+
+See [the app documentation](DOCS.md) before changing the mode from `dry-run`.
+
+Project source and issue tracker: <https://github.com/Jeycob/Immich-AlbumAI>
+

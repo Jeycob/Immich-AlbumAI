@@ -7,10 +7,12 @@ import json
 import logging
 import os
 import re
+import signal
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -49,6 +51,14 @@ class PipelineExecutionError(RuntimeError):
         self.return_code = return_code
         self.stdout = stdout
         self.stderr = stderr
+
+
+class PipelineCancelledError(RuntimeError):
+    """Raised after an in-flight planner has stopped for service shutdown."""
+
+    def __init__(self, phase: str) -> None:
+        super().__init__(f"{phase} cancelled during service shutdown")
+        self.phase = phase
 
 
 @dataclass(frozen=True)
@@ -224,7 +234,9 @@ class PlanningPipeline:
         current_plan_path: str | Path | None = None,
         run_retention_count: int = 30,
         timeout_seconds: int | None = None,
-        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        cancel_event: threading.Event | None = None,
+        termination_grace_seconds: float = 5.0,
+        process_factory: Callable[..., subprocess.Popen[str]] = subprocess.Popen,
     ) -> None:
         self.find_script_path = Path(find_script_path).expanduser().resolve()
         self.plan_script_path = Path(plan_script_path).expanduser().resolve()
@@ -247,7 +259,11 @@ class PlanningPipeline:
             raise ValueError("run_retention_count must be at least 1")
         self.run_retention_count = run_retention_count
         self.timeout_seconds = timeout_seconds
-        self.runner = runner
+        self.cancel_event = cancel_event
+        if termination_grace_seconds <= 0:
+            raise ValueError("termination_grace_seconds must be positive")
+        self.termination_grace_seconds = float(termination_grace_seconds)
+        self.process_factory = process_factory
         self._lock = threading.Lock()
 
         for path, label in (
@@ -328,23 +344,140 @@ class PlanningPipeline:
     def _run_phase(
         self, phase: str, command: list[str], workspace: Path
     ) -> subprocess.CompletedProcess[str]:
-        completed = self.runner(
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise PipelineCancelledError(phase)
+        process_options: dict[str, Any] = {
+            "cwd": str(workspace),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+        }
+        if os.name == "posix":
+            process_options["start_new_session"] = True
+        process = self.process_factory(command, **process_options)
+        process_group = os.name == "posix" and isinstance(
+            process, subprocess.Popen
+        )
+        started = time.monotonic()
+        try:
+            while True:
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    stdout, stderr = self._stop_process(
+                        process, process_group=process_group
+                    )
+                    self._write_phase_logs(phase, workspace, stdout, stderr)
+                    raise PipelineCancelledError(phase)
+
+                wait_seconds = 0.25
+                if self.timeout_seconds is not None:
+                    remaining = self.timeout_seconds - (time.monotonic() - started)
+                    if remaining <= 0:
+                        stdout, stderr = self._stop_process(
+                            process, process_group=process_group
+                        )
+                        self._write_phase_logs(phase, workspace, stdout, stderr)
+                        raise subprocess.TimeoutExpired(
+                            command,
+                            self.timeout_seconds,
+                            output=stdout,
+                            stderr=stderr,
+                        )
+                    wait_seconds = min(wait_seconds, remaining)
+                try:
+                    stdout, stderr = process.communicate(timeout=wait_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                self._write_phase_logs(phase, workspace, stdout, stderr)
+                raise PipelineCancelledError(phase)
+        except BaseException:
+            if process.poll() is None:
+                self._stop_process(process, process_group=process_group)
+            raise
+
+        completed = subprocess.CompletedProcess(
             command,
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=self.timeout_seconds,
+            int(process.returncode),
+            stdout,
+            stderr,
         )
         stdout = str(completed.stdout or "")
         stderr = str(completed.stderr or "")
-        _write_stage_file(workspace / f"{phase}.stdout.log", stdout.encode("utf-8"))
-        _write_stage_file(workspace / f"{phase}.stderr.log", stderr.encode("utf-8"))
+        self._write_phase_logs(phase, workspace, stdout, stderr)
         if completed.returncode != 0:
             raise PipelineExecutionError(
                 phase, command, int(completed.returncode), stdout, stderr
             )
         return completed
+
+    @staticmethod
+    def _write_phase_logs(
+        phase: str,
+        workspace: Path,
+        stdout: str | bytes | None,
+        stderr: str | bytes | None,
+    ) -> None:
+        def text(value: str | bytes | None) -> str:
+            if isinstance(value, bytes):
+                return value.decode("utf-8", errors="replace")
+            return str(value or "")
+
+        _write_stage_file(
+            workspace / f"{phase}.stdout.log", text(stdout).encode("utf-8")
+        )
+        _write_stage_file(
+            workspace / f"{phase}.stderr.log", text(stderr).encode("utf-8")
+        )
+
+    def _stop_process(
+        self,
+        process: subprocess.Popen[str],
+        *,
+        process_group: bool,
+    ) -> tuple[str | bytes | None, str | bytes | None]:
+        self._signal_process(process, process_group=process_group, force=False)
+        try:
+            return process.communicate(timeout=self.termination_grace_seconds)
+        except subprocess.TimeoutExpired:
+            self._signal_process(process, process_group=process_group, force=True)
+            try:
+                return process.communicate(timeout=self.termination_grace_seconds)
+            except subprocess.TimeoutExpired as exc:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+                return exc.output, exc.stderr
+
+    @staticmethod
+    def _signal_process(
+        process: subprocess.Popen[str],
+        *,
+        process_group: bool,
+        force: bool,
+    ) -> None:
+        if process_group:
+            try:
+                os.killpg(
+                    process.pid,
+                    signal.SIGKILL if force else signal.SIGTERM,
+                )
+                return
+            except ProcessLookupError:
+                return
+            except OSError:
+                # Fall back to the direct child if the session could not be
+                # signalled. This still bounds shutdown of the planner itself.
+                pass
+        if process.poll() is not None:
+            return
+        try:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+        except ProcessLookupError:
+            return
 
     def run(
         self,
@@ -470,6 +603,8 @@ class PlanningPipeline:
                     ).encode("utf-8"),
                 )
 
+                if self.cancel_event is not None and self.cancel_event.is_set():
+                    raise PipelineCancelledError("planning-publication")
                 os.replace(staging_directory, final_directory)
                 published = True
                 (final_directory / STAGING_MARKER_NAME).unlink(missing_ok=True)
@@ -515,6 +650,7 @@ Pipeline = PlanningPipeline
 
 __all__ = [
     "Pipeline",
+    "PipelineCancelledError",
     "PipelineExecutionError",
     "PipelineResult",
     "PlanningPipeline",

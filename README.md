@@ -23,6 +23,22 @@ Album reconciliation defaults to `dry-run`. No mode deletes albums or changes, m
 
 The container images include their runtime dependencies. No host Python environment or GPU is required for the continuous controller.
 
+## Home Assistant OS app
+
+The repository is also a Home Assistant app repository. On an `amd64` Home Assistant OS installation, add this repository URL in **Settings > Apps > App store > Repositories**:
+
+```text
+https://github.com/Jeycob/Immich-AlbumAI
+```
+
+Install **Immich AlbumAI**, set the reachable Immich URL including `/api`, enter a scoped API key, and configure home locations and Immich person names in the app UI. The app starts in `dry-run`, writes structured activity to the standard Home Assistant **Log** tab, exposes read-only status through protected ingress, and persists its SQLite state and planning runs in the app's private `/data` volume.
+
+The default background policy is intentionally conservative: one controller process, 500 assets per page, a 500 ms delay between pages, 30-minute incremental polling, daily full scans and reconciliation, niceness `10`, and idle-class disk I/O where supported. Home Assistant app configuration cannot impose Docker CPU or memory limits, so these bounded schedules and process priorities provide the low-impact behavior.
+
+The app does not require an AI endpoint. Immich Remote Machine Learning (for example an RTX host on port `3003`) remains configured in Immich itself; AlbumAI consumes the resulting recognized-person metadata. The separate visual-quality scorer is not included in the first Home Assistant app release and quality never changes album membership.
+
+Full installation, configuration, safety-mode, backup, and troubleshooting guidance is in [`immich_albumai/DOCS.md`](immich_albumai/DOCS.md). Do not run the Home Assistant app and another write-enabled AlbumAI controller against the same Immich user at the same time. Keep both in `dry-run` during migration, then stop the old controller before enabling `add-only` or `managed-sync` in the app.
+
 ## Install
 
 Clone the repository and open PowerShell in its root:
