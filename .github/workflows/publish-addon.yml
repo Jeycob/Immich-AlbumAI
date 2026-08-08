@@ -11,6 +11,8 @@ on:
       - "scripts/**"
       - "config/**"
       - ".dockerignore"
+      - ".github/workflows/addon-ci.yml"
+      - ".github/workflows/publish-addon.yml"
 
 permissions:
   contents: read
@@ -35,10 +37,10 @@ jobs:
     outputs:
       architectures: ${{ steps.info.outputs.architectures }}
       build_matrix: ${{ steps.matrix.outputs.matrix }}
-      description: ${{ steps.info.outputs.description }}
-      name: ${{ steps.info.outputs.name }}
-      url: ${{ steps.info.outputs.url }}
-      version: ${{ steps.info.outputs.version }}
+      description: ${{ steps.metadata.outputs.description }}
+      name: ${{ steps.metadata.outputs.name }}
+      url: ${{ steps.metadata.outputs.url }}
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7.0.1
@@ -51,11 +53,28 @@ jobs:
         with:
           path: "./${{ env.ADDON_PATH }}"
 
+      - name: Normalize Home Assistant app metadata
+        id: metadata
+        env:
+          RAW_DESCRIPTION: ${{ steps.info.outputs.description }}
+          RAW_IMAGE: ${{ steps.info.outputs.image }}
+          RAW_NAME: ${{ steps.info.outputs.name }}
+          RAW_URL: ${{ steps.info.outputs.url }}
+          RAW_VERSION: ${{ steps.info.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "description=$(jq -r . <<< "${RAW_DESCRIPTION}")" >> "${GITHUB_OUTPUT}"
+          echo "image=$(jq -r . <<< "${RAW_IMAGE}")" >> "${GITHUB_OUTPUT}"
+          echo "name=$(jq -r . <<< "${RAW_NAME}")" >> "${GITHUB_OUTPUT}"
+          echo "url=$(jq -r . <<< "${RAW_URL}")" >> "${GITHUB_OUTPUT}"
+          echo "version=$(jq -r . <<< "${RAW_VERSION}")" >> "${GITHUB_OUTPUT}"
+
       - name: Validate release coordinates
         env:
           CONFIG_ARCHITECTURES: ${{ steps.info.outputs.architectures }}
-          CONFIG_IMAGE: ${{ steps.info.outputs.image }}
-          CONFIG_VERSION: ${{ steps.info.outputs.version }}
+          CONFIG_IMAGE: ${{ steps.metadata.outputs.image }}
+          CONFIG_VERSION: ${{ steps.metadata.outputs.version }}
           EXPECTED_IMAGE: ${{ env.REGISTRY_PREFIX }}/${{ env.IMAGE_NAME }}
         shell: bash
         run: |
@@ -75,7 +94,7 @@ jobs:
 
       - name: Reject an existing immutable version tag
         env:
-          CONFIG_VERSION: ${{ steps.info.outputs.version }}
+          CONFIG_VERSION: ${{ steps.metadata.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: Jeycob
         shell: bash

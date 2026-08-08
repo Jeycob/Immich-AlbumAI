@@ -27,6 +27,17 @@ jobs:
         with:
           path: ./immich_albumai
 
+      - name: Normalize Home Assistant app metadata
+        id: metadata
+        env:
+          RAW_IMAGE: ${{ steps.app_info.outputs.image }}
+          RAW_VERSION: ${{ steps.app_info.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "image=$(jq -r . <<< "${RAW_IMAGE}")" >> "${GITHUB_OUTPUT}"
+          echo "version=$(jq -r . <<< "${RAW_VERSION}")" >> "${GITHUB_OUTPUT}"
+
       - name: Run the official Home Assistant app linter
         uses: frenck/action-addon-linter@v2.21
         with:
@@ -38,8 +49,8 @@ jobs:
       - name: Validate repository metadata
         env:
           APP_ARCHITECTURES: ${{ steps.app_info.outputs.architectures }}
-          APP_IMAGE: ${{ steps.app_info.outputs.image }}
-          APP_VERSION: ${{ steps.app_info.outputs.version }}
+          APP_IMAGE: ${{ steps.metadata.outputs.image }}
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -59,7 +70,7 @@ jobs:
 
       - name: Build the Home Assistant app image
         env:
-          APP_VERSION: ${{ steps.app_info.outputs.version }}
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           docker build \
             --file immich_albumai/Dockerfile \
@@ -70,7 +81,7 @@ jobs:
 
       - name: Verify image labels and runtime dependencies
         env:
-          APP_VERSION: ${{ steps.app_info.outputs.version }}
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
