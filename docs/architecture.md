@@ -176,7 +176,7 @@ The health service exposes controller status at `http://127.0.0.1:8090/status` i
 
 ## Security, privacy, and licensing
 
-The controller receives its API key as a Docker secret; the quality wrapper passes its key over standard input. Grant only the API permissions required by the selected reconciliation mode. The controller image runs as a non-root user with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs, and a local-only health port in the example Compose file.
+The controller receives its API key as a Docker secret; the quality wrapper passes its key over standard input. Grant only the API permissions required by the selected reconciliation mode. The controller image runs as a non-root user with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs, and a local-only health port in the example Compose file. Ephemeral tmpfs mounts provide `/tmp` and the non-root home directory required by the embedded PowerShell runtime; only `/data` persists.
 
 The data volume and quality workspace can contain private thumbnails, filenames, timestamps, GPS/person metadata, membership, and travel patterns. Protect them with restrictive permissions, encrypted storage, intentional backup/retention, and source-control exclusions.
 

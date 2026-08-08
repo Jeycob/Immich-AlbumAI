@@ -23,6 +23,7 @@ services:
         max-file: "3"
     tmpfs:
       - /tmp:size=128m,mode=1777
+      - /home/albumai:size=32m,uid=10001,gid=10001,mode=0700
     ports:
       - "127.0.0.1:8090:8090"
     volumes:

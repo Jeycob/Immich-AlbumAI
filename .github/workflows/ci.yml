@@ -83,18 +83,34 @@ jobs:
           --tag immich-albumai-controller:ci
           .
 
-      - name: Verify the controller image contract
+      - name: Verify the controller image metadata
         run: |
           test "$(docker image inspect immich-albumai-controller:ci --format '{{.Config.User}}')" = "10001:10001"
           docker image inspect immich-albumai-controller:ci --format '{{json .Config.Healthcheck.Test}}' | grep -q '127.0.0.1:8090/healthz'
-          docker run --rm --read-only --tmpfs /tmp:size=32m,mode=1777 --user 10001:10001 --entrypoint python3 immich-albumai-controller:ci -c 'import albumai_service'
-          docker run --rm --read-only --tmpfs /tmp:size=32m,mode=1777 --user 10001:10001 --entrypoint pwsh immich-albumai-controller:ci -NoLogo -NoProfile -NonInteractive -Command 'if ($PSVersionTable.PSVersion.Major -lt 7) { exit 1 }'
+
+      - name: Verify the controller Python runtime
+        run: >-
+          docker run --rm --read-only
+          --tmpfs /tmp:size=32m,mode=1777
+          --tmpfs /home/albumai:size=16m,uid=10001,gid=10001,mode=0700
+          --user 10001:10001 --entrypoint python3
+          immich-albumai-controller:ci -c 'import albumai_service'
+
+      - name: Verify the controller PowerShell runtime
+        run: >-
+          docker run --rm --read-only
+          --tmpfs /tmp:size=32m,mode=1777
+          --tmpfs /home/albumai:size=16m,uid=10001,gid=10001,mode=0700
+          --user 10001:10001 --entrypoint pwsh
+          immich-albumai-controller:ci -NoLogo -NoProfile -NonInteractive
+          -Command 'if ($PSVersionTable.PSVersion.Major -lt 7) { exit 1 }'
 
       - name: Run the planning pipeline inside the image
         run: |
           smoke_dir="$(mktemp -d)"
           chmod 0777 "$smoke_dir"
-          docker run --rm --read-only --tmpfs /tmp:size=32m,mode=1777 --user 10001:10001 \
+          docker run --rm --read-only --tmpfs /tmp:size=32m,mode=1777 \
+            --tmpfs /home/albumai:size=16m,uid=10001,gid=10001,mode=0700 --user 10001:10001 \
             --volume "$smoke_dir:/work" \
             --volume "$PWD/tests/container/asset-snapshot.json:/fixtures/asset-snapshot.json:ro" \
             --volume "$PWD/config/event-engine.example.json:/fixtures/event-engine.json:ro" \
@@ -103,7 +119,8 @@ jobs:
             -NoLogo -NoProfile -NonInteractive -File /app/scripts/Find-ImmichTrips.ps1 \
             -Workspace /work -AssetSnapshotPath /fixtures/asset-snapshot.json \
             -ConfigPath /fixtures/event-engine.json -FamilyGroupsPath /fixtures/family-groups.json
-          docker run --rm --read-only --tmpfs /tmp:size=32m,mode=1777 --user 10001:10001 \
+          docker run --rm --read-only --tmpfs /tmp:size=32m,mode=1777 \
+            --tmpfs /home/albumai:size=16m,uid=10001,gid=10001,mode=0700 --user 10001:10001 \
             --volume "$smoke_dir:/work" \
             --volume "$PWD/tests/container/asset-snapshot.json:/fixtures/asset-snapshot.json:ro" \
             --volume "$PWD/config/event-engine.example.json:/fixtures/event-engine.json:ro" \

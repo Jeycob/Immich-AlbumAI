@@ -17,6 +17,10 @@ RUN mkdir -p /data \
 ENV PYTHONPATH=/app/src \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    HOME=/home/albumai \
+    XDG_CONFIG_HOME=/home/albumai/.config \
+    XDG_CACHE_HOME=/home/albumai/.cache \
+    DOTNET_CLI_HOME=/home/albumai \
     POWERSHELL_TELEMETRY_OPTOUT=1 \
     POWERSHELL_UPDATECHECK=Off \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \

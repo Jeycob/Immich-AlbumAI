@@ -82,7 +82,7 @@ Ignore rules are not a security boundary. Before every push, inspect `git status
 
 ## Container boundary
 
-The example controller service runs as a non-root user with a read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, resource limits, and only a local-host status port. Only `/data` is persistently writable; configuration is mounted read-only and the API key is a Docker secret.
+The example controller service runs as a non-root user with a read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, resource limits, and only a local-host status port. Only `/data` is persistently writable; `/tmp` and `/home/albumai` are bounded ephemeral tmpfs mounts, configuration is mounted read-only, and the API key is a Docker secret.
 
 The quality curator is a separate one-shot container. It receives the API key over standard input, reads metadata and thumbnails, and may contact dependency/model hosts during build or first model initialization. It has no Immich album or asset mutation endpoint. Review image provenance and dependency changes before rebuilding either image.
 
