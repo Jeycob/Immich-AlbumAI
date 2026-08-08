@@ -11,10 +11,9 @@ The app defaults to `dry-run`. It never deletes albums, original assets, or file
 - Structured activity and error messages in the Home Assistant app log.
 - Persistent scan, plan, and reconciliation state in the app's `/data` volume.
 - `disabled`, `dry-run`, `add-only`, and guarded `managed-sync` modes.
-- Read-only status page through Home Assistant ingress and Supervisor watchdog support.
+- Read-only status page through Home Assistant ingress and a native container health check.
 - No host networking, privileged access, Docker socket, or Home Assistant API access.
 
 See [the app documentation](DOCS.md) before changing the mode from `dry-run`.
 
 Project source and issue tracker: <https://github.com/Jeycob/Immich-AlbumAI>
-

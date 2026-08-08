@@ -60,10 +60,8 @@ jobs:
             echo "The app version is not a valid container tag."
             exit 1
           fi
-          grep -Fx 'host_network: false' immich_albumai/config.yaml
           grep -Fx 'ingress: true' immich_albumai/config.yaml
-          grep -Fx 'watchdog: http://[HOST]:[PORT:8090]/healthz' immich_albumai/config.yaml
-          if grep -Eq '^(ports|docker_api|hassio_api|homeassistant_api|privileged):' immich_albumai/config.yaml; then
+          if grep -Eq '^(ports|docker_api|hassio_api|homeassistant_api|privileged|host_network):' immich_albumai/config.yaml; then
             echo "The app must not request host ports, privileged access, or control APIs."
             exit 1
           fi

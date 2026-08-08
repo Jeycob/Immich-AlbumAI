@@ -6,18 +6,14 @@ url: https://github.com/Jeycob/Immich-AlbumAI
 arch:
   - amd64
 image: ghcr.io/jeycob/immich-albumai-addon
-startup: application
-boot: auto
 timeout: 30
 init: false
 stage: experimental
-host_network: false
 ingress: true
 ingress_port: 8090
 ingress_entry: /status
 panel_icon: mdi:image-multiple
 panel_title: Immich AlbumAI
-watchdog: http://[HOST]:[PORT:8090]/healthz
 tmpfs: true
 backup: cold
 options:

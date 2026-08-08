@@ -31,8 +31,7 @@ Album deletion and original-asset mutation permissions are not required. The Imm
 3. Install **Immich AlbumAI**.
 4. Open its **Configuration** tab, replace the example Immich URL, enter the API key, and set the family and home values for your library.
 5. Keep `albums.mode` set to `dry-run`, save, and start the app.
-6. Enable the app's **Watchdog** toggle so Home Assistant can restart it after a failed health check.
-7. Watch the **Log** tab until the first scan and debounced planning cycle finish. Open the app UI to inspect `/status` through Home Assistant ingress.
+6. Watch the **Log** tab until the first scan and debounced planning cycle finish. Open the app UI to inspect `/status` through Home Assistant ingress.
 
 The first scan reads the complete Immich library and is the longest operation. Subsequent polls are incremental; the full scan still runs periodically to detect metadata, GPS, date, and recognized-person corrections that may not advance Immich's asset update cursor.
 
@@ -123,7 +122,7 @@ These controls complement the scheduler and page delay. A higher nice value does
 
 The app writes controller activity, counts, scheduling decisions, reconciliation previews, retries, and failures to standard output. Home Assistant collects these messages in the app's **Log** tab. Secrets are redacted.
 
-Use **Open Web UI** to view the read-only JSON status endpoint. Important fields include health state, scan timestamps, pending planning state, last plan, last reconciliation, and the most recent error. When the app's Watchdog toggle is enabled, the Supervisor checks `/healthz` and can restart the app if the controller stops responding.
+Use **Open Web UI** to view the read-only JSON status endpoint. Important fields include health state, scan timestamps, pending planning state, last plan, last reconciliation, and the most recent error. The container image also defines a native Docker health check against `/healthz`, so Home Assistant can report an unhealthy controller.
 
 Normal idle operation is intentionally quiet. A lack of asset-change messages between polls does not mean the app has stopped.
 
