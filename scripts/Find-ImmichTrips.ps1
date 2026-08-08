@@ -4,6 +4,8 @@
 
   [string]$Workspace = (Join-Path $env:USERPROFILE 'Immich-AlbumAI-data'),
 
+  [string]$AssetSnapshotPath,
+
   [string]$BaseUrl = $env:IMMICH_API_URL,
 
   [string]$ConfigPath,
@@ -17,8 +19,9 @@
 $ErrorActionPreference = 'Stop'
 
 $workDir = [IO.Path]::GetFullPath($Workspace)
+$useAssetSnapshot = -not [string]::IsNullOrWhiteSpace($AssetSnapshotPath)
 $baseUrl = ([string]$BaseUrl).TrimEnd('/')
-if ([string]::IsNullOrWhiteSpace($baseUrl)) {
+if (-not $useAssetSnapshot -and [string]::IsNullOrWhiteSpace($baseUrl)) {
   throw 'Set -BaseUrl or the IMMICH_API_URL environment variable (for example, http://immich.local:2283/api).'
 }
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -33,8 +36,15 @@ if ([string]::IsNullOrWhiteSpace($ApiKeyPath)) {
 $configPath = [IO.Path]::GetFullPath($ConfigPath)
 $groupsPath = [IO.Path]::GetFullPath($FamilyGroupsPath)
 $keyPath = [IO.Path]::GetFullPath($ApiKeyPath)
+$snapshotPath = $null
+if ($useAssetSnapshot) {
+  $snapshotPath = [IO.Path]::GetFullPath($AssetSnapshotPath)
+}
 
-foreach ($requiredPath in @($configPath, $groupsPath)) {
+foreach ($requiredPath in @($configPath, $groupsPath, $snapshotPath)) {
+  if ([string]::IsNullOrWhiteSpace([string]$requiredPath)) {
+    continue
+  }
   if (-not (Test-Path -LiteralPath $requiredPath)) {
     throw "Missing file: $requiredPath"
   }
@@ -43,17 +53,21 @@ foreach ($requiredPath in @($configPath, $groupsPath)) {
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 $groups = Get-Content -LiteralPath $groupsPath -Raw | ConvertFrom-Json
 $secureKey = $null
-$apiKey = [string]$env:IMMICH_API_KEY
-if ([string]::IsNullOrWhiteSpace($apiKey)) {
-  if (-not (Test-Path -LiteralPath $keyPath)) {
-    throw "Missing API key. Set IMMICH_API_KEY or create the DPAPI-protected file: $keyPath"
+$apiKey = $null
+$headers = $null
+if (-not $useAssetSnapshot) {
+  $apiKey = [string]$env:IMMICH_API_KEY
+  if ([string]::IsNullOrWhiteSpace($apiKey)) {
+    if (-not (Test-Path -LiteralPath $keyPath)) {
+      throw "Missing API key. Set IMMICH_API_KEY or create the DPAPI-protected file: $keyPath"
+    }
+    $secureKey = Get-Content -LiteralPath $keyPath | ConvertTo-SecureString
+    $apiKey = [System.Net.NetworkCredential]::new('', $secureKey).Password
   }
-  $secureKey = Get-Content -LiteralPath $keyPath | ConvertTo-SecureString
-  $apiKey = [System.Net.NetworkCredential]::new('', $secureKey).Password
-}
-$headers = @{
-  'x-api-key' = $apiKey
-  'Accept' = 'application/json'
+  $headers = @{
+    'x-api-key' = $apiKey
+    'Accept' = 'application/json'
+  }
 }
 
 $script:homeGeoCenter = $null
@@ -69,6 +83,35 @@ function Convert-ToTime {
     [Globalization.CultureInfo]::InvariantCulture,
     [Globalization.DateTimeStyles]::RoundtripKind
   )
+}
+
+function Read-AssetSnapshot {
+  param([Parameter(Mandatory = $true)][string]$Path)
+
+  $raw = [string](Get-Content -LiteralPath $Path -Raw)
+  $trimmed = $raw.TrimStart()
+  if ([string]::IsNullOrWhiteSpace($trimmed)) {
+    throw "Asset snapshot is empty: $Path"
+  }
+
+  $parsed = $raw | ConvertFrom-Json
+  if ($trimmed.StartsWith('[')) {
+    return @($parsed)
+  }
+  if (-not $trimmed.StartsWith('{')) {
+    throw "Asset snapshot must be a top-level array or an immich-albumai-asset-snapshot/v1 object: $Path"
+  }
+  if (
+    $null -eq $parsed.PSObject.Properties['schemaVersion'] -or
+    [string]$parsed.schemaVersion -ne 'immich-albumai-asset-snapshot/v1'
+  ) {
+    throw "Asset snapshot object has an unsupported schemaVersion: $Path"
+  }
+  if ($null -eq $parsed.PSObject.Properties['assets']) {
+    throw "Asset snapshot object is missing the 'assets' property: $Path"
+  }
+
+  return @($parsed.assets)
 }
 
 function Test-IsConfiguredHomeCity {
@@ -2363,51 +2406,68 @@ $seenAssetIds = [Collections.Generic.HashSet[string]]::new(
 )
 $duplicatePageAssets = 0
 $scanCreatedBefore = [datetimeoffset]::UtcNow
-$page = 1
 
-while ($true) {
-  $searchBody = @{
-    page = $page
-    size = $PageSize
-    order = 'asc'
-    # Freeze the upload-time upper bound so a phone upload cannot insert old
-    # photos into already-read pages and silently shift pagination mid-run.
-    createdBefore = $scanCreatedBefore.ToString('o')
-    withExif = $true
-    withPeople = $true
-    withDeleted = $false
-  } | ConvertTo-Json
-
-  $response = Invoke-RestMethod -Method Post -Uri "$baseUrl/search/metadata" `
-    -Headers $headers -ContentType 'application/json' -Body $searchBody
-
-  $items = @($response.assets.items)
-  foreach ($asset in $items) {
-    if (-not $seenAssetIds.Add([string]$asset.id)) {
-      $duplicatePageAssets++
-      continue
+if ($useAssetSnapshot) {
+  Write-Host "Loading Immich metadata from asset snapshot: $snapshotPath"
+  $snapshotAssets = @(Read-AssetSnapshot -Path $snapshotPath)
+  foreach ($asset in $snapshotAssets) {
+    $assetId = ([string]$asset.id).Trim()
+    if ([string]::IsNullOrWhiteSpace($assetId)) {
+      throw "Asset snapshot contains an asset with an empty ID: $snapshotPath"
+    }
+    if (-not $seenAssetIds.Add($assetId)) {
+      throw "Asset snapshot contains duplicate asset ID '$assetId': $snapshotPath"
     }
     $asset | Add-Member -NotePropertyName '_time' -NotePropertyValue (Convert-ToTime $asset.fileCreatedAt) -Force
     $allAssets.Add($asset)
   }
+  Write-Host "Asset snapshot loaded: $snapshotPath; unique assets: $($allAssets.Count)"
+} else {
+  $page = 1
 
-  Write-Host "  Page ${page}: $($items.Count) assets"
+  while ($true) {
+    $searchBody = @{
+      page = $page
+      size = $PageSize
+      order = 'asc'
+      # Freeze the upload-time upper bound so a phone upload cannot insert old
+      # photos into already-read pages and silently shift pagination mid-run.
+      createdBefore = $scanCreatedBefore.ToString('o')
+      withExif = $true
+      withPeople = $true
+      withDeleted = $false
+      withStacked = $true
+    } | ConvertTo-Json
 
-  if ($items.Count -eq 0) {
-    break
+    $response = Invoke-RestMethod -Method Post -Uri "$baseUrl/search/metadata" `
+      -Headers $headers -ContentType 'application/json' -Body $searchBody
+
+    $items = @($response.assets.items)
+    foreach ($asset in $items) {
+      if (-not $seenAssetIds.Add([string]$asset.id)) {
+        $duplicatePageAssets++
+        continue
+      }
+      $asset | Add-Member -NotePropertyName '_time' -NotePropertyValue (Convert-ToTime $asset.fileCreatedAt) -Force
+      $allAssets.Add($asset)
+    }
+
+    Write-Host "  Page ${page}: $($items.Count) assets"
+
+    if ($items.Count -eq 0) {
+      break
+    }
+    if (-not $response.assets.nextPage -and $items.Count -lt $PageSize) {
+      break
+    }
+    $page++
   }
 
-  if (-not $response.assets.nextPage -and $items.Count -lt $PageSize) {
-    break
+  if ($duplicatePageAssets -gt 0) {
+    Write-Warning "The search returned $duplicatePageAssets duplicate assets across pages; they were safely deduplicated by asset ID."
   }
-
-  $page++
+  Write-Host "Upload snapshot: $($scanCreatedBefore.ToString('o')); unique assets: $($allAssets.Count)"
 }
-
-if ($duplicatePageAssets -gt 0) {
-  Write-Warning "The search returned $duplicatePageAssets duplicate assets across pages; they were safely deduplicated by asset ID."
-}
-Write-Host "Upload snapshot: $($scanCreatedBefore.ToString('o')); unique assets: $($allAssets.Count)"
 
 $assets = @($allAssets | Sort-Object _time)
 $gpsAssets = @($assets | Where-Object { Test-HasGps $_ })
@@ -3009,7 +3069,8 @@ $participantProvenancePath = Join-Path $workDir 'participant-provenance.csv'
 $boundaryDiagnosticsPath = Join-Path $workDir 'boundary-diagnostics.csv'
 $gpsOutlierDiagnosticsPath = Join-Path $workDir 'gps-outlier-diagnostics.csv'
 
-@($events) | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $jsonPath -Encoding utf8
+ConvertTo-Json -InputObject @($events) -Depth 8 |
+  Set-Content -LiteralPath $jsonPath -Encoding utf8
 @($events) |
   Select-Object eventId, status, participantType, participantConfidence, tripType,
     firstForeign, lastForeign, confirmedReturn, closureReason, closureEvidenceTime,
@@ -3029,7 +3090,12 @@ $gpsOutlierDiagnosticsPath = Join-Path $workDir 'gps-outlier-diagnostics.csv'
     @{Name = 'touchedMonths'; Expression = { $_.touchedMonths -join ', ' }},
     createAlbum, suppressMonthly |
   Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding utf8
-@($suppressedMonths | Sort-Object) | Set-Content -LiteralPath $monthsPath -Encoding utf8
+$suppressedMonthLines = @($suppressedMonths | Sort-Object)
+if ($suppressedMonthLines.Count -eq 0) {
+  [IO.File]::WriteAllText($monthsPath, '', (New-Object Text.UTF8Encoding($false)))
+} else {
+  $suppressedMonthLines | Set-Content -LiteralPath $monthsPath -Encoding utf8
+}
 
 $participantDiagnosticRows = [Collections.Generic.List[object]]::new()
 foreach ($event in @($events)) {

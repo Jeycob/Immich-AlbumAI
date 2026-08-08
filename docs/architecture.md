@@ -1,178 +1,183 @@
 # Architecture
 
-Immich AlbumAI is a read-only analysis pipeline that turns Immich metadata into authoritative local album-membership plans and turns thumbnails into optional visual recommendations. The current repository stops at human review: it contains no code that creates albums or modifies Immich assets.
+Immich AlbumAI has two deliberately separate runtime paths:
 
-## Core invariant
+- a lightweight, always-on controller that maintains metadata state, generates deterministic album plans, and optionally reconciles complete plan membership into Immich;
+- a one-shot local quality container that scores previews and produces advisory cover, highlight, and future-memory recommendations.
 
-Every trip album contains the complete authoritative trip candidate set. Quality scores, visual clusters, burst logic, preview failures, quotas, and recommendation eligibility never add or remove album members.
-
-The planner owns membership. The quality stage is advisory only and may suggest cover candidates, highlights, and assets for future memories. A missing, failed, or disabled quality run leaves the membership plan unchanged.
+The planner owns membership. Quality scores, visual clusters, burst logic, preview failures, quotas, and recommendation eligibility never add or remove album members.
 
 ## Goals and non-goals
 
 The system is designed to:
 
 - detect travel windows and family-oriented monthly candidate sets;
-- retain provenance for why each asset entered an album-membership plan;
-- use `all-trip-candidates` membership for trip plans;
-- use `all-planner-candidates` membership for monthly-family plans;
-- score preview quality and group visual duplicates for advisory recommendations;
-- produce immutable, auditable membership and recommendation artifacts;
-- fail without mutating Immich when inputs, downloads, decoding, or scoring are incomplete.
+- maintain a durable, owner-scoped metadata view without repeatedly rebuilding all state;
+- retain provenance for why each asset entered a membership plan;
+- keep logical album identity stable when sequential detector plan IDs change;
+- create or reconcile managed Immich albums under an explicit safety mode;
+- preserve user-added album members and user-renamed albums;
+- score preview quality and group visual duplicates only for advisory recommendations;
+- fail closed on duplicate or malformed resolved identity, missing mappings, unsafe removal counts, and incomplete scans.
 
 It is not designed to:
 
 - let quality analysis filter album membership;
-- edit, move, delete, upload, or trash original media;
-- create, rename, delete, or change membership of Immich albums;
+- edit, move, delete, upload, restore, or trash original media;
+- delete Immich albums;
+- use manual event overrides as the primary mechanism for album identity;
 - replace human review of faces, expressions, private content, or narrative value;
 - provide a commercial-use license for `pyiqa` or its model weights.
 
 ## Components
 
-| Component | Responsibility | Immich access | Local writes |
+| Component | Responsibility | Immich access | Persistent writes |
 | --- | --- | --- | --- |
-| `scripts/Find-ImmichTrips.ps1` | Detect trip windows, classify participants, assess GPS evidence, and decide monthly suppression | `POST /search/metadata` | Trip reports, suppression list, diagnostic CSV files |
-| `scripts/New-ImmichAlbumPlan.ps1` | Build authoritative trip and monthly-family membership sets from detector output and current metadata | `POST /search/metadata` | Bare `album-plan.json` plans and human-readable CSV |
-| `scripts/Build-QualityCurator.ps1` | Build the pinned Docker recommendation image | Docker daemon only | Docker image and build cache |
-| `scripts/Invoke-QualityCuration.ps1` | Validate local inputs, obtain the API key, mount read-only configuration, and launch advisory analysis | Delegated to the container | Recommendation run and preview-cache directories |
-| `src/quality-curator/curate.py` | Normalize plans, fetch metadata/previews, extract features, score, cluster, recommend, and report | `POST /search/metadata`; `GET /assets/{id}/thumbnail` | Cached previews and immutable recommendation artifacts |
-| `tests/visual-curation/Test-VisualCurationContract.ps1` | Validate membership invariants, recommendation constraints, and negative controls | None | Temporary test files under the OS temp directory |
+| `albumai-controller` | Schedule scans, debounce changes, invoke planning, maintain logical identities, and reconcile albums | Metadata/user/version/album reads; mode-dependent album create/add/remove | `/data/state.sqlite3`, current snapshot, immutable service runs |
+| `src/albumai_service/scanner.py` | Perform overlapping incremental scans and atomic full scans, filter to the current owner's active timeline, fingerprint assets, and publish a snapshot | Read-only API calls | SQLite asset rows and `/data/current/asset-snapshot.json` |
+| `scripts/Find-ImmichTrips.ps1` | Detect trip windows, classify participants, assess GPS evidence, and decide monthly suppression | Reads the shared snapshot in controller operation; can query metadata in manual operation | Trip reports and diagnostic CSV files |
+| `scripts/New-ImmichAlbumPlan.ps1` | Build complete trip and monthly-family membership sets | Reads the same shared snapshot in controller operation; can query metadata in manual operation | `album-plan.json` and a human-readable CSV |
+| `src/albumai_service/identity.py` | Resolve source plans to stable logical plan IDs with deterministic global matching and reject duplicate resolved IDs | None | Logical-plan records through controller state |
+| `src/albumai_service/reconcile.py` | Compute membership diffs and perform mode-limited album reconciliation | Owned-album reads; optional album create and membership add/remove | Managed mapping, tracked membership, reconciliation journal |
+| `src/quality-curator/curate.py` | Fetch previews, score, cluster, recommend, and report | Metadata and thumbnail reads only | Cached previews and immutable recommendation artifacts |
 
-## Data flow
+## Controller data flow
 
 ```mermaid
 flowchart LR
-    I["Immich metadata"] -->|"read-only search"| D["Trip detector"]
-    D --> R["trip-report.json and diagnostics"]
-    R --> P["Membership-plan generator"]
-    I -->|"read-only search"| P
-    P --> B["album-plan.json with albumMembership"]
-    B --> N["Read-only legacy adapter"]
-    N --> C["album-candidates.json v2"]
-    C --> M["Authoritative albumMembership"]
-    C --> Q["Local quality advisor"]
-    I -->|"metadata and thumbnails only"| Q
-    Q --> K["Local preview cache"]
-    Q --> A["album-recommendations.json v2"]
-    M --> H["Human review"]
-    A --> H
-    H -. "No apply implementation" .-> X["Immich albums unchanged"]
+    I["Immich v3 API"] --> S["Incremental or full scanner"]
+    S --> DB["SQLite state and versioned fingerprints"]
+    DB --> SNAP["Atomic shared asset snapshot"]
+    SNAP --> D["Trip detector"]
+    D --> P["Membership-plan generator"]
+    P --> ID["Stable logical identity resolver"]
+    ID --> R["Mode-specific album reconciler"]
+    R -->|"dry-run: counts only"| O["Status, logs, and immutable run"]
+    R -->|"add-only or managed-sync"| I
+    P --> Q["Separate optional quality stage"]
+    Q --> A["Advisory recommendations only"]
 ```
 
-### Stage 1: event discovery
+### Persistent metadata state
 
-The detector pages through Immich metadata with EXIF and recognized-person data. It identifies foreign GPS clusters relative to configured home evidence, evaluates route and boundary evidence, infers likely participants, and writes an event report. The report distinguishes closed and ambiguous events and records why a monthly period should or should not be suppressed.
+The controller identifies a target by a fingerprint of the normalized Immich API URL and current user ID. Assets use the composite identity `(server fingerprint, asset ID)`, so moving the data volume between hosts does not mix different servers or accounts.
 
-GPS, filename, and face data are evidence, not authority. Diagnostic exports are intentionally detailed so a reviewer can audit boundary and participant decisions.
+SQLite stores canonical source metadata plus two versioned fingerprints:
 
-### Stage 2: authoritative membership planning
+- the membership fingerprint covers an explicit allowlist of fields that may change planning, including capture time, location and camera provenance, recognized person names, visibility, ownership, and deletion/archive state; unrelated EXIF captions, exposure values, ratings, and face presentation details remain stored metadata but do not schedule planning;
+- the preview fingerprint covers media content/update identity and thumbnail parameters relevant to quality-cache reuse.
 
-The planner re-reads current metadata and combines it with the trip report, family group, and suppressed-month list. It creates two logical plan kinds:
+Incremental updates upsert individual assets. Full scans stage a complete generation and commit it atomically; a failed or interrupted full scan leaves the previous committed generation intact. The current owner-scoped, active-timeline snapshot is written through a temporary file and atomic rename.
 
-- `trip`: `albumMembership.policy` is `all-trip-candidates`, and its asset IDs are the complete authoritative candidate set for the eligible closed event window;
-- `monthly-family`: `albumMembership.policy` is `all-planner-candidates`, and its asset IDs are all candidates admitted by monthly planner rules, including configured carry-forward.
+### Scan schedule and consistency limits
 
-The planner currently writes a bare plan array to `album-plan.json`, and every plan carries explicit `albumMembership`. At the start of a recommendation run, the curator's read-only legacy adapter validates the requested bare plans and normalizes them into `immich-ai-album-candidates/v2`. The normalized manifest records membership count, hash, IDs, provenance, and candidate revision. Membership is fixed before any thumbnails are downloaded. Quality configuration and recommendation output are not inputs to the membership hash.
+The example configuration polls every 30 minutes. Each incremental query starts 10 minutes before the saved cursor, and duplicate asset IDs are collapsed, so boundary updates are not lost. A successful scan atomically commits its cursor, last-successful membership digest, and a durable pending-planning signal. The service persists the 45-minute debounce window before acknowledging that signal, so a crash or a partially applied incremental scan cannot lose a replan request. The debounce is capped at 180 minutes. A separate 24-hour reconciliation timer reads the persisted logical plan and managed albums without invoking either PowerShell stage, so remote membership drift is eventually corrected even when source metadata is unchanged.
 
-### Stage 3: local advisory analysis
+Incremental search is based on the asset-level `updatedAt` timestamp. Immich can change EXIF records, GPS fields, or recognized-person/face associations without reliably advancing that timestamp. The controller therefore performs a full metadata scan every 24 hours by default. A hard removal is confirmed only after the asset is absent from two consecutive successful full scans; any full or incremental reappearance clears that tombstone. Incremental and full scans request EXIF and people data; neither filename nor a single GPS point is treated as identity authority.
 
-The wrapper starts a disposable container and passes the API key over standard input. Configuration files are mounted read-only; the workspace is mounted read-write for reports and cached previews. The container:
+### Shared snapshot and immutable planning runs
+
+Both PowerShell stages consume the same `/data/current/asset-snapshot.json` generation. This avoids a detector/planner race in which the two stages observe different remote libraries. A successful cycle writes an immutable `/data/service-runs/<run-id>/` directory containing the trip report, diagnostics, suppression list, and `album-plan.json`. Incomplete runs are not promoted as current.
+
+`planning.runRetentionCount` defaults to 30. Pruning runs only after a new run has been published successfully, and removes the oldest controller-managed published directories above the configured limit. At startup the controller removes only stale `.staging-*` directories carrying a valid AlbumAI staging marker; it leaves `current`, SQLite state, unmarked or unrecognized directories, and published runs within retention untouched.
+
+Trip membership uses `all-trip-candidates`; monthly-family membership uses `all-planner-candidates`. The complete planner set is authoritative before any quality work begins.
+
+### Stable logical identity
+
+Detector source IDs are sequential labels and may change when earlier events are inserted or boundaries shift. They are not remote album identity.
+
+- A monthly-family plan uses `monthly-family:<YYYY-MM>`.
+- A new trip receives a deterministic logical trip ID.
+- Candidate continuity edges combine normalized membership overlap, time overlap, and shared-asset evidence. A deterministic globally maximum-weight one-to-one assignment selects identity inheritance, so a locally strongest greedy edge cannot strand a better total mapping.
+- During a split, the globally selected child inherits the old identity and other children receive deterministic new identities. During a merge, the globally selected old identity survives and the remaining old plans retire. Planner ordering does not affect the assignment.
+- Empty, duplicate, or otherwise colliding resolved logical IDs are rejected before reconciliation work or remote mutation is persisted.
+
+Logical plans are persisted per server fingerprint in SQLite.
+
+### Managed album resolution
+
+Each managed album receives a deterministic marker in its description and a persistent mapping from `(server fingerprint, logical ID)` to the returned Immich album ID. Resolution prefers the persisted ID and can recover an unmapped album only through a unique marker match.
+
+If a mapped album is missing, no longer contains its exact marker line, has a different owner when both owner IDs are available, or a marker matches more than one owned album, the controller blocks that plan rather than mutating an uncertain album or creating a duplicate. Album names are presentation, not identity. Existing albums are not renamed, so user renames survive later reconciliations.
+
+### Reconciliation modes
+
+| Mode | Remote effect |
+| --- | --- |
+| `disabled` | Planning may continue, but reconciliation performs no album operations. |
+| `dry-run` | Calculates would-create, addition, and removal counts; performs no remote writes. |
+| `add-only` | Creates a marked album when needed and adds missing planned members in bounded batches. Never removes membership. |
+| `managed-sync` | Performs `add-only` behavior and may remove obsolete members that AlbumAI previously added and recorded for that logical album. |
+
+The membership diff is deliberately asymmetric:
+
+```text
+toAdd = desired - current
+toRemove = (trackedByAlbumAI AND current) - desired
+preservedUserAssets = (current - trackedByAlbumAI) - desired
+```
+
+AlbumAI records each attempted batch in the operation journal, confirms it against remote membership, and only then updates tracked state. Repeating a successful run is idempotent, and a restart can recover the narrow interval between a successful remote addition and its local tracked-state commit.
+
+Managed synchronization has two mutation phases. First, every current destination is created or resolved, populated, and read back. Second, the controller computes every source diff before any removal. A relocation is removable only after its target membership is verified and then revalidated immediately before the source batch. A crash or target failure can therefore leave duplicate album membership, never a gap.
+
+`maximumRemovalsPerRun` is a global budget across the complete second phase. If the preflight total exceeds it, no source removals run; safe destination additions may already exist. `maximumRemovalFraction` remains per source. Its denominator is derived from membership in the last successfully applied baseline, so additions from a safety-stopped cycle cannot dilute the fraction on a retry or unrelated replan. Verified relocations may bypass only the fractional gate, never the global absolute budget.
+
+Retry time, attempt count, pending reconciliation work, the low-frequency reconciliation clock, last successfully applied baseline, and the journal persist in `/data/state.sqlite3`. A restart resumes a due retry against the exact saved plans without rerunning detection or planning. Exponential backoff starts at `scheduler.retryIntervalMinutes` and caps at six hours. A configuration digest change clears pending retry work before the new policy is planned. Failed and safety-stopped cycles do not advance the baseline. Dry-run and disabled modes never advance it; add-only merges new current plans while retaining absent plans for a future managed-sync cleanup. A successful managed-sync retains an absent baseline plan while its album still has tracked members and reduces that record to the remaining tracked set. This lets a later metadata correction relocate those members before the retired record is finally dropped.
+
+When `includeCurrentMonth` is `false`, the controller also requests one fresh plan when it first observes each new UTC calendar month. The month marker and debounce timestamps are committed as one persisted scheduler value. A restart therefore resumes the pending debounce, while a completed, blocked, ambiguous, or safety-stopped run cannot re-arm the same month. If metadata or configuration already has a debounce pending, the calendar trigger records the month without extending that debounce's trailing edge. A new month supersedes saved reconciliation work because month eligibility changed.
+
+No mode deletes an album or original asset. No mode changes original metadata, uploads, moves, restores, or trashes media.
+
+## Separate advisory quality path
+
+The quality wrapper starts a disposable container and passes the API key over standard input. Configuration files are mounted read-only; the workspace is mounted read-write for reports and cached previews. The container:
 
 1. validates the version 2 membership manifest and requested plan IDs;
-2. reads a consistent metadata snapshot boundary;
-3. downloads edited Immich previews into a fingerprinted, sharded cache;
-4. extracts deterministic sharpness, exposure, resolution, perceptual-hash, histogram, people, and capture-time features;
-5. runs configured `pyiqa` metrics (`musiq-spaq` and `musiq-ava` by default), or deterministic mock scores for integration testing;
-6. converts raw measures to within-plan percentile scores;
-7. groups near-duplicates, bursts, and capture units for representative recommendations;
-8. ranks optional cover, highlight, and future-memory candidates subject to recommendation quotas and diversity rules;
-9. writes evidence, CSV, JSON, and an HTML review report to a temporary directory;
-10. atomically renames the temporary directory to the final run ID only after successful completion.
+2. reads a consistent metadata boundary;
+3. downloads edited Immich previews into a fingerprinted cache;
+4. extracts deterministic image features and perceptual clusters;
+5. runs configured `pyiqa` metrics or deterministic mock scores;
+6. ranks optional cover, highlight, and future-memory candidates;
+7. writes evidence, JSON, CSV, and an HTML review report atomically.
 
-This stage writes `immich-ai-album-recommendations/v2`. It declares `advisoryOnly: true` and `affectsAlbumMembership: false`. Its recommended asset IDs must be subsets of the source membership, but non-recommended assets remain members. A hard preview or scoring failure means only that an asset cannot be recommended from that run.
-
-## Version 2 schemas
-
-The pipeline uses three independently hashed schema families:
-
-- `immich-ai-album-candidates/v2`: authoritative membership and provenance;
-- `immich-quality-curator-config/v2`: model, scoring, clustering, and recommendation policy;
-- `immich-ai-album-recommendations/v2`: optional presentation and memory suggestions.
-
-Candidate revisions and membership hashes never include model weights, quality scores, recommendation quotas, or recommendation output. Recommendation revisions bind the exact source membership hash and quality-config hash. See [`curation-contract.md`](curation-contract.md) for normative examples and validation gates.
+The result declares `advisoryOnly: true` and `affectsAlbumMembership: false`. Recommended IDs must be subsets of source membership, while every non-recommended source asset remains an album member. A failed or disabled quality run cannot change controller reconciliation.
 
 ## Artifact model
 
-A completed recommendation run contains:
-
 | Artifact | Authority and purpose |
 | --- | --- |
-| `album-candidates.json` | Authoritative version 2 album-membership manifest, revision hashes, and provenance. |
-| `album-recommendations.json` | Optional cover, highlight, and future-memory suggestions. Never a membership source or approval. |
-| `album-recommendation-evidence.jsonl` | One audit record per member with raw/normalized scores, clusters, recommendation roles, and reason codes. |
-| `asset-scores.csv` | Human-readable derived view. Convenient for analysis but not an authoritative machine input. |
-| `index.html` | Local review surface linking to cached previews. |
-| `run-summary.json` | Compact counts and explicit zero-mutation and advisory-only statements. |
-
-The preview cache is outside individual run directories and keyed by asset identity plus checksum, update state, and thumbnail parameters. Cache reuse avoids repeated downloads without weakening the input fingerprint.
-
-## Read-only trust boundary
-
-The API surface is intentionally narrow:
-
-- metadata search uses `POST /search/metadata` because Immich accepts the query as a JSON body; it is a read operation;
-- preview retrieval uses `GET /assets/{id}/thumbnail`;
-- no component defines a generic request helper that accepts arbitrary methods or paths;
-- no album, asset-update, upload, trash, or delete endpoint is present;
-- the runner has no `-Apply` parameter, and recommendations report `applySupported: false`.
-
-The contract test adds a second layer for compatible offline PowerShell runners: it inspects the PowerShell abstract syntax tree for network and process-launch commands and uses runtime tripwires for forbidden operations.
-
-This boundary does not make every local artifact harmless. The cache and reports contain private thumbnails and metadata and must be protected as sensitive data.
-
-## Determinism and auditability
-
-Deterministic behavior is provided by:
-
-- canonical JSON hashing for manifests, candidate revisions, membership sets, recommendation sets, and configuration;
-- stable sorting by plan, capture time, score, and asset identity;
-- fingerprinted preview-cache paths;
-- explicit config and model/version metadata in each run;
-- append-style JSONL evidence with one record per album member;
-- refusal to overwrite an existing final or temporary run ID;
-- mock-model scores derived deterministically for integration testing.
-
-The membership hash must remain identical across changes to quality models, weights, quotas, clusters, hardware, or recommendations. Real neural-model recommendations can still vary across hardware, library versions, model weights, and numerical kernels. The run records enough information to investigate those differences without granting them membership authority.
+| `/data/state.sqlite3` | Durable scan cursor, fingerprints, full-scan generation, logical-plan history, last applied reconciliation baseline, managed mappings, tracked assets, periodic/retry schedules, pending reconciliation work, and operation journal. |
+| `/data/current/asset-snapshot.json` | Atomic active-asset snapshot shared by detector and planner. |
+| `/data/service-runs/<run-id>/` | Immutable event diagnostics and complete album plan from one controller cycle. |
+| `album-candidates.json` | Normalized version 2 membership manifest for a quality run. |
+| `album-recommendations.json` | Optional cover, highlight, and future-memory recommendations; never a membership source. |
+| `album-recommendation-evidence.jsonl` | Per-member scores, clusters, recommendation roles, and reason codes. |
+| `index.html` | Local quality-review surface linking to cached previews. |
 
 ## Failure behavior
 
-The pipeline fails closed for its current read-only scope:
+The controller and quality stage fail closed at their respective boundaries:
 
-- missing or duplicate plan IDs are rejected;
-- membership counts, hashes, policies, and ownership are validated;
-- a trip plan is rejected unless its membership equals its complete authoritative trip candidate set;
-- missing Immich assets invalidate the stale membership plan rather than being silently dropped;
-- preview download, decode, model initialization, or scoring failures may fail or mark the recommendation run incomplete, but cannot narrow membership;
-- preview size and pagination have safety limits;
-- an existing run ID is never reused;
-- incomplete output remains in a dot-prefixed temporary directory and is never presented as completed;
-- none of these failures can trigger an Immich mutation because no mutation method exists.
+- a failed full scan does not replace the prior committed SQLite generation;
+- planning starts only after a complete shared snapshot is published;
+- invalid membership counts, policies, IDs, or hashes are rejected, and every planned asset ID must be a unique exact member of the immutable input snapshot;
+- malformed plans and duplicate resolved logical identities block reconciliation before remote mutation;
+- a missing mapped album, missing/corrupt exact marker, unexpected known owner, or non-unique marker blocks mutation and duplicate creation;
+- destination additions are verified before a complete removal preflight; unsafe global removal counts block every removal while already verified additions may remain;
+- only a remotely verified and immediately revalidated relocation may bypass the per-album fractional gate, never the global absolute gate;
+- failed reconciliation is retried from persisted work with bounded exponential backoff, while a configuration change invalidates that pending work;
+- uncertain remote creation is resolved by a unique marker or reported as blocked;
+- preview or model failures cannot narrow album membership;
+- an existing immutable run ID is never overwritten.
 
-## Security and privacy
+The health service exposes controller status at `http://127.0.0.1:8090/status` in the example Compose deployment. Logs and status report dry-run plans and failures without exposing the API key.
 
-The API key is read from an environment variable or a Windows DPAPI-protected file by the PowerShell stages. The recommendation wrapper passes it to the container over standard input rather than as a command-line argument or mounted plaintext configuration. It is cleared from wrapper variables after the container exits.
+## Security, privacy, and licensing
 
-The local workspace may contain previews, filenames, timestamps, location/person metadata, membership, scores, and recommendations. Operational controls should include restrictive filesystem permissions, encrypted storage, intentional backup/retention policy, and exclusion from source control. The HTML report is intended to be opened locally and should not be published to a web server.
+The controller receives its API key as a Docker secret; the quality wrapper passes its key over standard input. Grant only the API permissions required by the selected reconciliation mode. The controller image runs as a non-root user with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs, and a local-only health port in the example Compose file.
 
-The container may contact dependency and model-hosting services during build or first model initialization, but photo previews are fetched only from the configured Immich server and processed locally.
+The data volume and quality workspace can contain private thumbnails, filenames, timestamps, GPS/person metadata, membership, and travel patterns. Protect them with restrictive permissions, encrypted storage, intentional backup/retention, and source-control exclusions.
 
-## Licensing boundary
-
-The image pins `pyiqa==0.1.16`. Upstream `pyiqa` uses the PolyForm Noncommercial License 1.0.0, and individual weights may add separate conditions. The architecture therefore assumes noncommercial evaluation unless the operator has independently established appropriate rights or replaced the scorer. Licensing is an operational deployment gate, not a runtime feature.
-
-## Future apply boundary
-
-[`curation-contract.md`](curation-contract.md) describes a possible separate approval and non-destructive reconciliation protocol. That protocol is deliberately outside the current executable architecture. A future implementation must remain a separate command, default to dry-run, and require approval bound to the exact membership hash.
-
-For apply, `toAdd` is calculated from approved membership, never from scores or recommendations. Cover changes require a separate optional presentation approval. Legacy version 1 selection artifacts must be rejected for apply, not reinterpreted. Until such code exists and is separately reviewed, album creation and membership changes are unsupported.
+The quality image pins `pyiqa==0.1.16`. Upstream `pyiqa` uses the PolyForm Noncommercial License 1.0.0, and model weights may add separate conditions. Reconciliation itself does not require the quality image or its neural models.

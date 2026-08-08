@@ -1,49 +1,51 @@
 # Immich AlbumAI
 
-Immich AlbumAI discovers trip and monthly-family album candidates, records authoritative album membership, and scores previews locally to produce optional cover, highlight, and future-memory recommendations. It does **not** create albums, change assets, or write anything to Immich.
+Immich AlbumAI discovers trip and monthly-family album candidates, records authoritative album membership, and can reconcile those plans into Immich albums from a lightweight, always-on controller container. A separate local quality container scores previews for optional cover, highlight, and future-memory recommendations.
 
 Every trip album contains the complete authoritative trip candidate set. Quality scores, visual clusters, burst logic, preview failures, quotas, and recommendation eligibility never add or remove album members. They affect advisory recommendations only.
 
-The workflow has three stages:
+The workflow has four stages:
 
-1. detect candidate trips from Immich metadata;
-2. build trip and monthly-family candidate plans;
-3. rank previews and group similar images in a local Docker container for advisory recommendations.
+1. maintain a persistent metadata snapshot with incremental and full scans;
+2. detect candidate trips and build trip and monthly-family plans after a debounce period;
+3. reconcile complete plan membership according to the configured safety mode;
+4. optionally rank previews and group similar images in a separate local container for advisory recommendations.
 
-The output is an HTML review report plus JSON, JSONL, and CSV evidence. There is currently no apply command.
+Album reconciliation defaults to `dry-run`. No mode deletes albums or changes, moves, trashes, or deletes original assets. The optional quality output is an HTML review report plus JSON, JSONL, and CSV evidence; it remains advisory and is never an album-membership source.
 
 ## Requirements
 
-- PowerShell 7 (`pwsh`) is recommended; Windows PowerShell 5.1 is also supported by the PowerShell scripts and contract test.
-- Docker Engine or Docker Desktop.
+- Docker Engine or Docker Desktop for the continuous controller.
+- PowerShell 7 (`pwsh`) only for manual host-side analysis or the optional quality-curator helper scripts; Windows PowerShell 5.1 remains supported by the planning scripts and contract tests.
 - An Immich server reachable from both the host and the curator container.
-- An Immich API key that can search asset metadata and read thumbnails. Use the least privilege your Immich version supports.
-- For the default GPU path: an NVIDIA GPU, compatible host drivers, and NVIDIA Container Toolkit support in Docker.
-- For CPU-only use: enough memory and time to run the configured image-quality models.
+- An Immich v3 server and an API key with the least privileges needed for the selected mode. Read-only planning needs server/user, metadata-search, and album-read access. `add-only` additionally needs album creation and album-asset addition; `managed-sync` also needs album-asset removal. Album deletion and asset mutation permissions are not required.
+- Optional quality scoring can use an NVIDIA GPU with compatible host drivers and NVIDIA Container Toolkit support, or run more slowly on CPU.
 
-The Docker image installs Python dependencies itself. No host Python environment is required for normal use.
+The container images include their runtime dependencies. No host Python environment or GPU is required for the continuous controller.
 
 ## Install
 
-Clone the repository, open PowerShell in its root, and build the curator image:
+Clone the repository and open PowerShell in its root:
 
 ```powershell
 git clone git@github.com:Jeycob/Immich-AlbumAI.git
 Set-Location .\Immich-AlbumAI
 ```
 
+The continuous controller is built by Docker Compose in the deployment section below. Building the separate quality-curator image is optional:
+
 ```powershell
 pwsh -NoProfile -File .\scripts\Build-QualityCurator.ps1
 ```
 
-The default image tag is `immich-albumai-curator:0.2.0`. Override it consistently when building and running:
+Its default image tag is `immich-albumai-curator:0.2.0`. Override it consistently when building and running:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Build-QualityCurator.ps1 `
   -Image 'immich-albumai-curator:local'
 ```
 
-The first build and first real scoring run download container layers, Python packages, and model weights. Later runs reuse the Docker volume `immich_albumai_model_cache`.
+The first quality-image build and first real scoring run download container layers, Python packages, and model weights. Later runs reuse the Docker volume `immich_albumai_model_cache`.
 
 ## Configure
 
@@ -125,11 +127,77 @@ The version 2 contract separates authoritative membership from optional visual r
 - `immich-quality-curator-config/v2` controls scoring and recommendation quotas only.
 - `immich-ai-album-recommendations/v2` records advisory cover, highlight, and future-memory candidates. It declares `advisoryOnly: true` and `affectsAlbumMembership: false`.
 
-For a trip plan, `albumMembership.assetIds` is the complete authoritative trip candidate set. Its count and SHA-256 hash are validated independently from recommendation output. See [`docs/curation-contract.md`](docs/curation-contract.md) for the normative schemas and future approval/apply rules.
+For a trip plan, `albumMembership.assetIds` is the complete authoritative trip candidate set. Its count and SHA-256 hash are validated independently from recommendation output. See [`docs/curation-contract.md`](docs/curation-contract.md) for the normative membership and recommendation schemas.
 
-## Run
+## Continuous controller with Docker Compose
 
-All commands below are read-only with respect to Immich. They write only to the selected local workspace and Docker cache.
+The controller is a small CPU-only service. It does not run the neural quality models and is intended to remain online beside Immich. Its named `/data` volume persists SQLite state, the current shared metadata snapshot, and immutable planning runs.
+
+Create private configuration and a plaintext Docker secret file outside source control. Run this block in PowerShell 7 (`pwsh`), because `Read-Host -MaskInput` is not available in Windows PowerShell 5.1:
+
+```powershell
+New-Item -ItemType Directory -Path .\private -Force | Out-Null
+Copy-Item .\config\service.example.json .\private\service.json
+Copy-Item .\config\event-engine.example.json .\private\event-engine.json
+Copy-Item .\config\family-groups.example.json .\private\family-groups.json
+
+$apiKey = Read-Host 'Immich API key' -MaskInput
+Set-Content -LiteralPath .\private\immich-api-key.txt `
+  -Value $apiKey -NoNewline
+Remove-Variable apiKey
+```
+
+Edit the three JSON files. In `service.json`, set an Immich URL that the container can reach, including the `/api` suffix. Leave `albums.mode` set to `dry-run` for the first deployment. Then start the controller:
+
+```powershell
+docker compose -f .\compose.example.yaml up -d --build
+docker compose -f .\compose.example.yaml logs -f albumai-controller
+```
+
+The health and status endpoint is available only on the local host at [http://127.0.0.1:8090/status](http://127.0.0.1:8090/status). Persistent controller data includes:
+
+- `/data/state.sqlite3`: scan cursors, versioned asset fingerprints, logical-plan identities, managed-album mappings, tracked membership, and the reconciliation journal;
+- `/data/current/asset-snapshot.json`: the atomically published metadata snapshot shared with both PowerShell planners;
+- `/data/service-runs/<run-id>/`: immutable trip reports, diagnostics, and `album-plan.json` from each completed planning cycle.
+
+Back up the named volume and do not use `docker compose down -v` unless you intentionally want to delete mappings, tracked-membership safety state, scan history, and planning runs.
+
+The example allows 30 seconds for an orderly container stop and rotates local Docker logs at three 10 MiB files, preventing unbounded log growth.
+
+The default schedule polls Immich every 30 minutes with a 10-minute overlap and runs a full metadata scan every 24 hours. Changes are debounced for 45 minutes, up to a maximum of 180 minutes, before rebuilding plans. Independently, `scheduler.reconciliationIntervalHours` defaults to `24`: this low-frequency pass reuses the persisted plan to correct managed-album drift without running either PowerShell planner. The full scan is required because edits to EXIF, GPS, and recognized-person associations do not reliably advance the asset-level `updatedAt` field used by incremental search. Hard removal from controller state requires absence from two consecutive successful full scans; any intervening observation resets that tombstone.
+
+`planning.runRetentionCount` defaults to `30`. After successfully publishing a new service run, the controller prunes only the oldest successfully published, controller-managed run directories above that limit. At startup it removes only stale `.staging-*` directories carrying a valid AlbumAI staging marker; `current`, SQLite state, unmarked or unrecognized directories, and published runs within retention remain untouched.
+
+### Review dry-run, then enable synchronization
+
+Let the first full scan and one debounced planning cycle finish. In `dry-run`, status and logs show planned album creation, addition, and removal counts, but the controller performs no remote writes. Review the current snapshot, the newest immutable service run, trip boundaries, plan membership, names, and planned reconciliation counts.
+
+The controller deliberately does not adopt an existing unmarked album merely because its name matches a plan. This prevents it from taking ownership of a personal album, but an older manually created album can coexist with a newly managed one. Review or rename such albums before enabling writes. Treat `albums.markerPrefix` as immutable after the first managed album is created: changing it makes the exact ownership check reject the existing mapping instead of silently taking it over.
+
+To copy the persisted review artifacts out of the named volume without modifying it, use the gitignored `controller-review` directory. Treat the exported files as private and move them to encrypted storage if they must be retained:
+
+```powershell
+New-Item -ItemType Directory -Path .\controller-review -Force | Out-Null
+docker compose -f .\compose.example.yaml cp `
+  albumai-controller:/data/current .\controller-review\current
+docker compose -f .\compose.example.yaml cp `
+  albumai-controller:/data/service-runs .\controller-review\service-runs
+```
+
+When the plans are trustworthy, change `albums.mode` in `private/service.json` to `managed-sync` and restart the service:
+
+```powershell
+docker compose -f .\compose.example.yaml restart albumai-controller
+docker compose -f .\compose.example.yaml logs -f albumai-controller
+```
+
+`managed-sync` may create managed albums, add missing planned assets, and remove only assets that this controller previously recorded as added to that logical album. User-added assets and user-renamed albums are preserved. Reconciliation is destination-first: all current destinations are populated and read back before the controller preflights any source removal. A failed destination therefore leaves a safe duplicate, not an asset missing from both albums. The absolute `maximumRemovalsPerRun` limit is global to the complete cycle. If that total is exceeded, no removals occur, although safe destination additions from the first phase may remain. The fractional limit is evaluated per source against the last successfully applied baseline and can be bypassed only for a relocation that is read back from another current destination, then revalidated immediately before removal. For an intermediate rollout, use `add-only`, which creates albums and adds missing assets but never removes membership.
+
+Retry time, attempt count, pending reconciliation work, last periodic-reconciliation time, last successfully applied cleanup baseline, and the operation journal are persisted in `/data/state.sqlite3`. A restart resumes a due reconciliation retry from the saved plan without regenerating it. Backoff begins at `scheduler.retryIntervalMinutes`, doubles after each failed attempt, and caps at six hours. A configuration change clears pending retry work so an old plan is never applied under new policy. Dry-run and disabled cycles never advance the remote baseline; add-only retains absent plans so later managed-sync cleanup is not orphaned. Managed-sync also retains a retired baseline entry while its old album still has tracked members, allowing a later GPS/date/person correction to relocate those remaining members safely.
+
+## Manual analysis and quality review
+
+The commands below remain read-only with respect to Immich. They write only to the selected local workspace and Docker cache; they do not use the controller's reconciliation mode.
 
 ### 1. Detect trips
 
@@ -210,20 +278,31 @@ Get-ChildItem .\tests\event-engine\Test-*.ps1 |
 
 The visual contract can also validate a compatible offline runner with `-RunnerScript`; it rejects runners whose PowerShell syntax tree contains network or process-launch commands.
 
-## Read-only guarantee
+## Mutation and safety guarantees
 
-The shipped code has no Immich apply implementation.
+Controller behavior is explicit and mode-specific:
 
-- `Find-ImmichTrips.ps1` and `New-ImmichAlbumPlan.ps1` call only `POST /search/metadata`, which is a read-only search operation.
-- `curate.py` calls only `POST /search/metadata` and `GET /assets/{id}/thumbnail`.
-- The curator has no create, update, delete, trash, move, upload, album-membership, or original-file endpoint.
-- The PowerShell generators and curator expose no `-Apply` switch.
-- Recommendation artifacts record `immichMutationsPerformed: false`, `originalsChanged: false`, `applySupported: false`, `advisoryOnly: true`, and `affectsAlbumMembership: false`.
-- Run directories are finalized by atomic rename and are not overwritten.
+| `albums.mode` | Album creation | Add planned assets | Remove album membership |
+| --- | --- | --- | --- |
+| `disabled` | No | No | No |
+| `dry-run` | No | No | No; planned counts only |
+| `add-only` | Yes | Yes, in bounded batches | No |
+| `managed-sync` | Yes | Yes, in bounded batches | Only assets previously added and tracked by AlbumAI, subject to the absolute limit and the fractional-limit rule for verified relocations |
 
-`POST` does not always mean mutation: Immich's metadata search uses `POST` for a query body. It does not change server state.
+In every mode:
 
-These guarantees apply to the files shipped in this repository. Review local modifications and container images before relying on them. The future apply protocol described in [`docs/curation-contract.md`](docs/curation-contract.md) is a design only and is not implemented.
+- AlbumAI never deletes an album, original asset, or file.
+- It never edits asset metadata, moves or uploads media, or trashes/restores assets.
+- It does not rename an existing album, so a user rename is preserved.
+- A remote asset not present in AlbumAI's tracked-membership state is treated as user-added and preserved.
+- A persisted mapping that points to a missing album, lacks its exact ownership marker, belongs to a different known owner, or has an ambiguous management marker blocks reconciliation instead of mutating or creating a likely duplicate.
+- A removal-limit violation blocks source removals. Destination-first additions already confirmed safe may remain.
+
+Managed albums carry a deterministic marker in their description and are bound to a stable logical-plan ID and Immich album ID in SQLite. Sequential detector IDs can change between scans. AlbumAI scores all eligible old/new trip continuity edges and uses a deterministic globally maximum-weight one-to-one assignment: the selected child inherits an old identity during a split, while the selected old identity survives a merge. Other split children receive deterministic new identities, retired sources are cleaned only through destination-first verified relocation, and duplicate resolved IDs fail before saved work or remote mutation. Monthly identities are stable by month.
+
+The manual PowerShell planner and the quality curator remain read-only. `Find-ImmichTrips.ps1` and `New-ImmichAlbumPlan.ps1` use Immich's read-only `POST /search/metadata` query, while `curate.py` additionally reads thumbnails. The quality stage has no create, membership, asset-update, trash, upload, or delete endpoint, and its output cannot alter controller membership. Completed local run directories are finalized by atomic rename and are not overwritten.
+
+Review local modifications, configuration, API permissions, and container images before relying on these guarantees.
 
 ## Privacy and local data
 
@@ -266,7 +345,7 @@ Confirm that `docker run --gpus all` works with a simple CUDA image. Otherwise r
 
 ### Model download or initialization fails
 
-The first real run needs network access for model weights and may take time. Check Docker DNS/proxy settings and available disk space. A failed temporary run is not promoted to a final run directory, and Immich remains unchanged.
+The first real run needs network access for model weights and may take time. Check Docker DNS/proxy settings and available disk space. A failed temporary run is not promoted to a final run directory, and the quality process makes no Immich changes.
 
 ### A run ID already exists
 
@@ -279,4 +358,4 @@ Review `asset-scores.csv`, the HTML report, and reason codes. The curator scores
 ## Design documents
 
 - [`docs/architecture.md`](docs/architecture.md) describes components, data flow, trust boundaries, and failure behavior.
-- [`docs/curation-contract.md`](docs/curation-contract.md) defines the version 2 candidate, recommendation, approval, and future non-destructive apply artifacts.
+- [`docs/curation-contract.md`](docs/curation-contract.md) defines the version 2 membership and advisory recommendation separation and its reconciliation safety principles.

@@ -1,0 +1,41 @@
+services:
+  albumai-controller:
+    build:
+      context: .
+      dockerfile: Dockerfile.controller
+    image: immich-albumai-controller:1.0.0
+    container_name: immich_albumai_controller
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 0.50
+    mem_limit: 1536m
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - albumai_data:/data
+      - ./private/service.json:/config/service.json:ro
+      - ./private/event-engine.json:/config/event-engine.json:ro
+      - ./private/family-groups.json:/config/family-groups.json:ro
+    secrets:
+      - immich_api_key
+
+volumes:
+  albumai_data:
+
+secrets:
+  immich_api_key:
+    file: ./private/immich-api-key.txt

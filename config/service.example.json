@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "immich-albumai-service/v1",
+  "immich": {
+    "apiUrl": "http://immich.example.test:2283/api",
+    "apiKeyFile": "/run/secrets/immich_api_key",
+    "pageSize": 1000,
+    "pageDelayMilliseconds": 250,
+    "requestTimeoutSeconds": 120
+  },
+  "scheduler": {
+    "pollIntervalMinutes": 30,
+    "incrementalOverlapMinutes": 10,
+    "debounceMinutes": 45,
+    "maximumDebounceMinutes": 180,
+    "fullScanIntervalHours": 24,
+    "reconciliationIntervalHours": 24,
+    "retryIntervalMinutes": 5
+  },
+  "planning": {
+    "eventConfigPath": "/config/event-engine.json",
+    "familyGroupsPath": "/config/family-groups.json",
+    "includeCurrentMonth": false,
+    "runRetentionCount": 30
+  },
+  "albums": {
+    "mode": "dry-run",
+    "markerPrefix": "Immich-AlbumAI managed:v1",
+    "addBatchSize": 100,
+    "removeBatchSize": 50,
+    "maximumRemovalsPerRun": 200,
+    "maximumRemovalFraction": 0.25
+  },
+  "dataDirectory": "/data",
+  "healthPort": 8090
+}

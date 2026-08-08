@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "immich-albumai-asset-snapshot/v1",
+  "serverFingerprint": "sha256:container-ci-fixture",
+  "fullScanGeneration": 1,
+  "assetCount": 1,
+  "assets": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "ownerId": "00000000-0000-0000-0000-000000000002",
+      "type": "IMAGE",
+      "checksum": "container-ci-fixture",
+      "fileCreatedAt": "2025-01-15T10:00:00.000Z",
+      "localDateTime": "2025-01-15T11:00:00.000+01:00",
+      "createdAt": "2025-01-15T10:01:00.000Z",
+      "updatedAt": "2025-01-15T10:01:00.000Z",
+      "visibility": "timeline",
+      "people": [
+        {
+          "name": "Primary User"
+        }
+      ],
+      "exifInfo": {
+        "country": "Home Country",
+        "city": "Fixture City",
+        "latitude": 50.0755,
+        "longitude": 14.4378
+      }
+    }
+  ]
+}

@@ -10,11 +10,18 @@ id_*
 **/.ssh/
 **/secrets/
 **/credentials/
+private/
 **/immich-api-key.txt
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.sqlite-*
+**/state.sqlite3*
 
 # User-specific configuration (commit only sanitized *.example.* files)
 **/event-engine.json
 **/family-groups.json
+**/service.json
 **/docker-config/
 
 # Immich snapshots, plans, reports, and journals
@@ -35,6 +42,9 @@ id_*
 **/participant-provenance.csv
 **/boundary-diagnostics.csv
 **/gps-outlier-diagnostics.csv
+**/asset-snapshot.json
+!tests/container/asset-snapshot.json
+**/run-manifest.json
 **/asset-scores.csv
 **/run-summary.json
 
@@ -44,6 +54,11 @@ id_*
 **/previews/
 **/model-cache/
 **/remote-snapshot/
+**/service-runs/
+**/controller-review/
+**/controller.lock
+**/.albumai-staging.json
+**/.staging-*/
 *.log
 *.tmp
 *.bak
