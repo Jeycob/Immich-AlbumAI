@@ -1,5 +1,5 @@
 name: Immich AlbumAI
-version: "0.1.0"
+version: "0.2.0"
 slug: immich_albumai
 description: Low-impact background planning and safe reconciliation of Immich trip and family albums
 url: https://github.com/Jeycob/Immich-AlbumAI
@@ -60,6 +60,7 @@ options:
     carry_suppressed_monthly_candidates_forward: true
     minimum_monthly_assets: 15
   runtime:
+    planning_workers: 2
     nice_level: 10
     ionice_idle: true
 schema:
@@ -110,5 +111,6 @@ schema:
     carry_suppressed_monthly_candidates_forward: bool
     minimum_monthly_assets: "int(1,10000)"
   runtime:
+    planning_workers: "int(1,3)"
     nice_level: "int(0,19)"
     ionice_idle: bool

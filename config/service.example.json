@@ -20,7 +20,8 @@
     "eventConfigPath": "/config/event-engine.json",
     "familyGroupsPath": "/config/family-groups.json",
     "includeCurrentMonth": false,
-    "runRetentionCount": 30
+    "runRetentionCount": 30,
+    "workerCount": 2
   },
   "albums": {
     "mode": "dry-run",

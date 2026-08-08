@@ -131,8 +131,11 @@ configuration:
         description: Minimum candidate count required to create a monthly-family plan.
   runtime:
     name: Host impact
-    description: Lower CPU and disk scheduling priority for the background controller.
+    description: Control planner parallelism and lower CPU and disk scheduling priority for the background controller.
     fields:
+      planning_workers:
+        name: Planning workers
+        description: Maximum concurrent workers for independent trip summaries. Use 2 for a balanced four-core host; allowed range is 1 to 3. This is not a CPU limit.
       nice_level:
         name: CPU nice level
         description: Unix niceness from 0 to 19; larger values yield more CPU time to other apps.

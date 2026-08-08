@@ -17,6 +17,8 @@ AlbumAI starts in preview-only mode and never deletes original photos, videos, f
 
 The first scan reads the whole library and therefore takes the longest. Later scans are incremental, with a regular full check so corrections made in Immich are not missed.
 
+Independent trip summaries use two workers by default. In the Home Assistant configuration you can set `runtime.planning_workers` from `1` (most gentle) to `3` (more concurrency); this is not a CPU-percentage limit. The trip detector and album planner report progress in the log about every 30 seconds.
+
 ## Choose how to run it
 
 | Option | Best for |

@@ -77,7 +77,7 @@ SECTION_KEYS: dict[str, set[str]] = {
         "carry_suppressed_monthly_candidates_forward",
         "minimum_monthly_assets",
     },
-    "runtime": {"nice_level", "ionice_idle"},
+    "runtime": {"planning_workers", "nice_level", "ionice_idle"},
 }
 
 
@@ -517,6 +517,13 @@ def prepare_config(
     )
     event_config["albums"]["minimumMonthlyAssets"] = minimum_monthly_assets
 
+    planning_workers = _integer(
+        runtime.get("planning_workers"),
+        "runtime.planning_workers",
+        default=2,
+        minimum=1,
+        maximum=3,
+    )
     nice_level = _integer(
         runtime.get("nice_level"),
         "runtime.nice_level",
@@ -554,6 +561,7 @@ def prepare_config(
             "familyGroupsPath": family_path.as_posix(),
             "includeCurrentMonth": include_current_month,
             "runRetentionCount": retention,
+            "workerCount": planning_workers,
         },
         "albums": {
             "mode": mode,
@@ -580,6 +588,7 @@ def prepare_config(
         ),
         "niceLevel": nice_level,
         "ioniceIdle": ionice_idle,
+        "planningWorkers": planning_workers,
     }
     return PreparedAddonConfig(
         service_config=service_config,

@@ -52,6 +52,7 @@ class ServiceConfig:
     family_groups_path: Path
     include_current_month: bool
     planning_run_retention_count: int
+    planning_worker_count: int
     health_port: int
 
 
@@ -276,6 +277,7 @@ def load_config(path: Path) -> ServiceConfig:
             "familyGroupsPath",
             "includeCurrentMonth",
             "runRetentionCount",
+            "workerCount",
         },
         "planning",
     )
@@ -297,6 +299,13 @@ def load_config(path: Path) -> ServiceConfig:
     )
     if page_size > 1000:
         raise ConfigurationError("immich.pageSize must not exceed 1000")
+
+    planning_worker_count = _positive_int(
+        planning_raw.get("workerCount", 1),
+        "planning.workerCount",
+    )
+    if planning_worker_count > 3:
+        raise ConfigurationError("planning.workerCount must not exceed 3")
 
     return ServiceConfig(
         immich=ImmichConfig(
@@ -351,5 +360,6 @@ def load_config(path: Path) -> ServiceConfig:
             planning_raw.get("runRetentionCount", 30),
             "planning.runRetentionCount",
         ),
+        planning_worker_count=planning_worker_count,
         health_port=health_port,
     )

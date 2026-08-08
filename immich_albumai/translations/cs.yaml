@@ -131,8 +131,11 @@ configuration:
         description: Nejmenší počet kandidátů potřebný pro měsíční rodinný plán.
   runtime:
     name: Zatížení hostitele
-    description: Snížení priority procesoru a disku pro řadič běžící na pozadí.
+    description: Nastavení počtu souběžných výpočtů a snížení priority procesoru a disku pro řadič běžící na pozadí.
     fields:
+      planning_workers:
+        name: Paralelní výpočty
+        description: Nejvyšší počet souběžných úloh pro nezávislé souhrny cest. Pro čtyřjádrový počítač použijte 2; povolený rozsah je 1 až 3. Nejde o limit procent CPU.
       nice_level:
         name: Priorita CPU
         description: Unixová hodnota nice od 0 do 19; vyšší číslo upřednostní ostatní aplikace.

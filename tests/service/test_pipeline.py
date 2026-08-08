@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import call, patch
@@ -47,6 +48,21 @@ class ImmediateProcess:
 
     def kill(self) -> None:
         self.returncode = -9
+
+
+class OnePollDelayProcess(ImmediateProcess):
+    def __init__(self, command: list[str]) -> None:
+        super().__init__(command)
+        self.calls = 0
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        self.calls += 1
+        if self.calls == 1:
+            # Make the heartbeat assertion deterministic even on Windows
+            # systems whose monotonic clock has a relatively coarse tick.
+            time.sleep(0.02)
+            raise subprocess.TimeoutExpired(self.args, timeout or 0)
+        return "ok", ""
 
 
 class BlockingProcess:
@@ -122,6 +138,7 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.publication_directory = self.root / "service-runs"
+        self.commands: list[list[str]] = []
         self.planner_output: object = {
             "planId": "trip:default",
             "kind": "trip",
@@ -137,6 +154,7 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
     def process_factory(
         self, command: list[str], **kwargs: object
     ) -> ImmediateProcess:
+        self.commands.append(command)
         workspace = Path(str(kwargs["cwd"]))
         script = Path(command[command.index("-File") + 1]).name
         if script == self.find_script.name:
@@ -148,6 +166,22 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
                 encoding="utf-8",
             )
         return ImmediateProcess(command)
+
+    def delayed_process_factory(
+        self, command: list[str], **kwargs: object
+    ) -> OnePollDelayProcess:
+        self.commands.append(command)
+        workspace = Path(str(kwargs["cwd"]))
+        script = Path(command[command.index("-File") + 1]).name
+        if script == self.find_script.name:
+            (workspace / "trip-report.json").write_text("[]\n", encoding="utf-8")
+            (workspace / "suppressed-months.txt").write_text("", encoding="utf-8")
+        else:
+            (workspace / "album-plan.json").write_text(
+                json.dumps(self.planner_output),
+                encoding="utf-8",
+            )
+        return OnePollDelayProcess(command)
 
     def make_pipeline(
         self,
@@ -321,6 +355,45 @@ class PlanningPipelineRetentionTests(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     self.make_pipeline(retention=value)  # type: ignore[arg-type]
+
+    def test_planning_workers_are_passed_only_to_trip_detector(self) -> None:
+        pipeline = self.make_pipeline(planning_workers=3)
+
+        pipeline.run(self.snapshot, run_id="worker-command-run")
+
+        finder_command, planner_command = self.commands
+        worker_index = finder_command.index("-PlanningWorkers")
+        self.assertEqual(finder_command[worker_index + 1], "3")
+        self.assertNotIn("-PlanningWorkers", planner_command)
+
+    def test_planning_worker_count_must_be_from_one_to_three(self) -> None:
+        for value in (0, 4, True, 1.5, "2"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.make_pipeline(planning_workers=value)  # type: ignore[arg-type]
+
+    def test_phase_events_include_progress_and_elapsed_time(self) -> None:
+        events: list[tuple[str, dict[str, object]]] = []
+        pipeline = self.make_pipeline(
+            process_factory=self.delayed_process_factory,
+            phase_event_callback=lambda event, fields: events.append(
+                (event, dict(fields))
+            ),
+            progress_interval_seconds=0.005,
+        )
+
+        pipeline.run(self.snapshot, run_id="phase-events-run")
+
+        for phase in ("find-immich-trips", "new-immich-album-plan"):
+            phase_events = [item for item in events if item[1]["phase"] == phase]
+            self.assertEqual(phase_events[0][0], "planning-phase-started")
+            self.assertIn("planning-phase-progress", [item[0] for item in phase_events])
+            self.assertEqual(phase_events[-1][0], "planning-phase-complete")
+            self.assertEqual(phase_events[-1][1]["returnCode"], 0)
+            self.assertEqual(phase_events[-1][1]["outcome"], "succeeded")
+            self.assertGreaterEqual(
+                float(phase_events[-1][1]["elapsedSeconds"]), 0.0
+            )
 
     def test_initialization_removes_only_marked_owned_staging_directories(self) -> None:
         self.publication_directory.mkdir()

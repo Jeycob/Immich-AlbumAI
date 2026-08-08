@@ -113,6 +113,7 @@ Travel classification is evidence-based. The detector uses coherent GPS routes, 
 
 ### `runtime`
 
+- `planning_workers`: parallel workers used for independent trip summaries, from `1` to `3`. Default: `2`. On a four-core host, `2` is a balanced setting; `3` may help libraries containing many trips but leaves less CPU headroom for Home Assistant. This setting is not a CPU-percentage limit.
 - `nice_level`: Unix process niceness from `0` to `19`; larger values yield more CPU time to other Home Assistant workloads. Default: `10`.
 - `ionice_idle`: request idle-class disk scheduling when the host supports it. Enabled by default.
 
@@ -120,7 +121,7 @@ These controls complement the scheduler and page delay. A higher nice value does
 
 ## Logs and status
 
-The app writes controller activity, counts, scheduling decisions, reconciliation previews, retries, and failures to standard output. Home Assistant collects these messages in the app's **Log** tab. Secrets are redacted.
+The app writes controller activity, counts, scheduling decisions, reconciliation previews, retries, and failures to standard output. The trip detector and album planner emit a progress message about every 30 seconds with their elapsed time. Home Assistant collects these messages in the app's **Log** tab. Secrets are redacted.
 
 Use **Open Web UI** to view the read-only JSON status endpoint. Important fields include health state, scan timestamps, pending planning state, last plan, last reconciliation, and the most recent error. The container image also defines a native Docker health check against `/healthz`, so Home Assistant can report an unhealthy controller.
 
@@ -172,6 +173,6 @@ Incremental polling cannot reliably observe every metadata correction. Wait for 
 
 ### Home Assistant is busy during the first scan
 
-Increase `immich.page_delay_milliseconds`, reduce `immich.page_size`, increase `scheduler.poll_interval_minutes`, or raise `runtime.nice_level`. Keep daily full scans enabled because they are required for correctness.
+Reduce `runtime.planning_workers`, increase `immich.page_delay_milliseconds`, reduce `immich.page_size`, increase `scheduler.poll_interval_minutes`, or raise `runtime.nice_level`. Keep daily full scans enabled because they are required for correctness.
 
 Support and source: <https://github.com/Jeycob/Immich-AlbumAI>

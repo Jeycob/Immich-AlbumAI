@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -177,6 +178,74 @@ class AssetStateStoreTests(unittest.TestCase):
             self.assertEqual(snapshot["fullScanGeneration"], 0)
             self.assertEqual(snapshot["assetCount"], 1)
             self.assertEqual(snapshot["assets"], [record.metadata])
+
+    def test_incremental_page_uses_one_transaction_and_rolls_back_as_a_unit(
+        self,
+    ) -> None:
+        with AssetStateStore(self.database_path) as store:
+            statements: list[str] = []
+            store._connection.set_trace_callback(statements.append)
+
+            changes = store.upsert_assets(
+                "server-a",
+                [make_asset("asset-a"), make_asset("asset-b")],
+            )
+
+            self.assertEqual([change.created for change in changes], [True, True])
+            self.assertEqual(
+                sum(statement == "BEGIN IMMEDIATE" for statement in statements),
+                1,
+            )
+            self.assertEqual(sum(statement == "COMMIT" for statement in statements), 1)
+            self.assertEqual(
+                [record.asset_id for record in store.list_assets("server-a")],
+                ["asset-a", "asset-b"],
+            )
+
+            # A database error after the first row must roll back the whole
+            # fetched page rather than expose a partially committed batch.
+            store._connection.execute(
+                """
+                CREATE TRIGGER reject_asset_d
+                BEFORE INSERT ON assets
+                WHEN NEW.asset_id = 'asset-d'
+                BEGIN
+                    SELECT RAISE(ABORT, 'rejected test asset');
+                END
+                """
+            )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "rejected test asset"):
+                store.upsert_assets(
+                    "server-a",
+                    [make_asset("asset-c"), make_asset("asset-d")],
+                )
+            self.assertEqual(
+                [record.asset_id for record in store.list_assets("server-a")],
+                ["asset-a", "asset-b"],
+            )
+
+    def test_full_scan_page_is_staged_in_one_transaction(self) -> None:
+        with AssetStateStore(self.database_path) as store:
+            scan = store.begin_full_scan("server-a")
+            statements: list[str] = []
+            store._connection.set_trace_callback(statements.append)
+
+            staged_count = scan.stage_assets(
+                [make_asset("asset-a"), make_asset("asset-b")]
+            )
+
+            self.assertEqual(staged_count, 2)
+            self.assertEqual(
+                sum(statement == "BEGIN IMMEDIATE" for statement in statements),
+                1,
+            )
+            self.assertEqual(sum(statement == "COMMIT" for statement in statements), 1)
+            result = store.complete_full_scan(scan.scan_id)
+            self.assertEqual(result.asset_count, 2)
+            self.assertEqual(
+                [record.asset_id for record in store.list_assets("server-a")],
+                ["asset-a", "asset-b"],
+            )
 
     def test_failed_full_scan_does_not_change_committed_generation_or_assets(self) -> None:
         with AssetStateStore(self.database_path) as store:

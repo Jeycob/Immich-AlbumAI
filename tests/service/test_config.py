@@ -39,6 +39,7 @@ def valid_config() -> dict:
         "planning": {
             "includeCurrentMonth": False,
             "runRetentionCount": 30,
+            "workerCount": 2,
         },
         "albums": {"maximumRemovalFraction": 0.25},
         "healthPort": 8090,
@@ -73,6 +74,14 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(config.scheduler.incremental_overlap_seconds, 600)
         self.assertEqual(config.scheduler.reconciliation_interval_seconds, 86400)
         self.assertEqual(config.planning_run_retention_count, 30)
+        self.assertEqual(config.planning_worker_count, 2)
+
+    def test_missing_worker_count_keeps_legacy_single_worker_default(self) -> None:
+        value = valid_config()
+        del value["planning"]["workerCount"]
+        self.write(value)
+
+        self.assertEqual(load_config(self.path).planning_worker_count, 1)
 
     def test_scheduler_defaults_use_low_impact_intervals(self) -> None:
         value = valid_config()
@@ -114,6 +123,10 @@ class ConfigurationTests(unittest.TestCase):
             ("retention-zero", {"planning": {"runRetentionCount": 0}}),
             ("retention-string", {"planning": {"runRetentionCount": "30"}}),
             ("retention-boolean", {"planning": {"runRetentionCount": True}}),
+            ("workers-zero", {"planning": {"workerCount": 0}}),
+            ("workers-too-large", {"planning": {"workerCount": 4}}),
+            ("workers-string", {"planning": {"workerCount": "2"}}),
+            ("workers-boolean", {"planning": {"workerCount": True}}),
             (
                 "removal-fraction-boolean",
                 {"albums": {"maximumRemovalFraction": True}},

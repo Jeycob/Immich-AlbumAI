@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -248,6 +249,36 @@ class ReconcileWorkPersistenceTests(unittest.TestCase):
             self.assertEqual(
                 state.list_reconciled_plans(self.server), [reconciled]
             )
+
+
+class PlanningPhaseHealthTests(unittest.TestCase):
+    def test_callback_exposes_and_clears_live_phase_progress(self) -> None:
+        service = AlbumAiService.__new__(AlbumAiService)
+        service.health = HealthState()
+
+        with patch("albumai_service.app._log") as log:
+            service._planning_phase_event(
+                "planning-phase-progress",
+                {"phase": "find-immich-trips", "elapsedSeconds": 60.5},
+            )
+            active = service.health.snapshot()
+            self.assertEqual(active["planningPhase"], "find-immich-trips")
+            self.assertEqual(active["planningPhaseElapsedSeconds"], 60.5)
+
+            service._planning_phase_event(
+                "planning-phase-complete",
+                {
+                    "phase": "find-immich-trips",
+                    "elapsedSeconds": 61.0,
+                    "returnCode": 0,
+                    "outcome": "succeeded",
+                },
+            )
+
+        completed = service.health.snapshot()
+        self.assertIsNone(completed["planningPhase"])
+        self.assertIsNone(completed["planningPhaseElapsedSeconds"])
+        self.assertEqual(log.call_count, 2)
 
 
 class ScannerPlanningSignalTests(unittest.TestCase):

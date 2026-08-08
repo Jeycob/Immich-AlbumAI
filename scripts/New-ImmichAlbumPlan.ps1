@@ -119,6 +119,49 @@ function Convert-ToAssetTime {
   )
 }
 
+function Get-TimeLowerBound {
+  param(
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Items,
+    [Parameter(Mandatory = $true)][datetimeoffset]$Time
+  )
+
+  $low = 0
+  $high = $Items.Count
+  while ($low -lt $high) {
+    $middle = [int][Math]::Floor(($low + $high) / 2.0)
+    if ([datetimeoffset]$Items[$middle]._time -lt $Time) {
+      $low = $middle + 1
+    } else {
+      $high = $middle
+    }
+  }
+
+  return $low
+}
+
+function Get-SortedTimeSlice {
+  param(
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Items,
+    [Parameter(Mandatory = $true)][datetimeoffset]$StartInclusive,
+    [Parameter(Mandatory = $true)][datetimeoffset]$EndExclusive
+  )
+
+  if ($Items.Count -eq 0 -or $EndExclusive -le $StartInclusive) {
+    return @()
+  }
+
+  $startIndex = Get-TimeLowerBound -Items $Items -Time $StartInclusive
+  $endIndex = Get-TimeLowerBound -Items $Items -Time $EndExclusive
+  $count = $endIndex - $startIndex
+  if ($count -le 0) {
+    return @()
+  }
+
+  $result = [object[]]::new($count)
+  [Array]::Copy($Items, $startIndex, $result, 0, $count)
+  return $result
+}
+
 function Read-AssetSnapshot {
   param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -367,6 +410,17 @@ if ($useAssetSnapshot) {
 }
 
 $assets = @($allAssets | Sort-Object _time)
+$assetById = [Collections.Generic.Dictionary[string, object]]::new(
+  [StringComparer]::OrdinalIgnoreCase
+)
+$assetOrderById = [Collections.Generic.Dictionary[string, int]]::new(
+  [StringComparer]::OrdinalIgnoreCase
+)
+for ($assetIndex = 0; $assetIndex -lt $assets.Count; $assetIndex++) {
+  $assetId = [string]$assets[$assetIndex].id
+  $assetById[$assetId] = $assets[$assetIndex]
+  $assetOrderById[$assetId] = $assetIndex
+}
 $familyCandidateAssetIds = [Collections.Generic.HashSet[string]]::new(
   [StringComparer]::OrdinalIgnoreCase
 )
@@ -443,8 +497,10 @@ foreach ($event in $events) {
   }
 
   $candidateAssets = @(
-    $assets |
-      Where-Object { $_._time -ge $windowStart -and $_._time -lt $windowEndExclusive }
+    Get-SortedTimeSlice `
+      -Items $assets `
+      -StartInclusive $windowStart `
+      -EndExclusive $windowEndExclusive
   )
 
   if ($candidateAssets.Count -eq 0) {
@@ -530,8 +586,16 @@ foreach ($monthGroup in $monthGroups) {
 
   $carriedCandidateCount = $carryOverAssetIds.Count
   $candidateAssets = @(
-    $assets |
-      Where-Object { $combinedCandidateIds.Contains([string]$_.id) }
+    @(
+      foreach ($candidateId in $combinedCandidateIds) {
+        $candidateKey = [string]$candidateId
+        if (-not $assetById.ContainsKey($candidateKey)) {
+          throw "Monthly candidate asset '$candidateKey' is missing from the loaded snapshot."
+        }
+        $assetById[$candidateKey]
+      }
+    ) |
+      Sort-Object @{ Expression = { $assetOrderById[[string]$_.id] } }
   )
 
   if (

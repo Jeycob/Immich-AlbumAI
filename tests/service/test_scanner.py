@@ -11,6 +11,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
+from unittest import mock
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -228,6 +229,30 @@ class AssetScannerTests(unittest.TestCase):
         self.assertEqual(result.created_count, 1)
         self.assertEqual(result.membership_changed_count, 1)
         self.assertEqual(result.active_asset_count, 2)
+
+    def test_incremental_assets_are_written_in_bounded_batches(self) -> None:
+        scanner = AssetScanner(
+            self.client,
+            self.asset_store,
+            self.controller_state,
+            write_batch_size=2,
+        )
+        new_assets = [make_asset(f"asset-{suffix}") for suffix in ("b", "c", "d")]
+        self.client.queue_scan(new_assets)
+
+        with mock.patch.object(
+            self.asset_store,
+            "upsert_assets",
+            wraps=self.asset_store.upsert_assets,
+        ) as upsert_pages:
+            result = scanner.scan(now=INCREMENTAL_SCAN_TIME)
+
+        self.assertEqual(
+            [len(call.args[1]) for call in upsert_pages.call_args_list],
+            [2, 1],
+        )
+        self.assertEqual(result.created_count, 3)
+        self.assertEqual(result.active_asset_count, 4)
 
     def test_gps_change_requests_planning(self) -> None:
         changed = self._mark_updated(self.original)

@@ -2,6 +2,9 @@
   [ValidateRange(1, 10000)]
   [int]$PageSize = 1000,
 
+  [ValidateRange(1, 3)]
+  [int]$PlanningWorkers = 1,
+
   [string]$Workspace = (Join-Path $env:USERPROFILE 'Immich-AlbumAI-data'),
 
   [string]$AssetSnapshotPath,
@@ -83,6 +86,49 @@ function Convert-ToTime {
     [Globalization.CultureInfo]::InvariantCulture,
     [Globalization.DateTimeStyles]::RoundtripKind
   )
+}
+
+function Get-TimeLowerBound {
+  param(
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Items,
+    [Parameter(Mandatory = $true)][datetimeoffset]$Time
+  )
+
+  $low = 0
+  $high = $Items.Count
+  while ($low -lt $high) {
+    $middle = [int][Math]::Floor(($low + $high) / 2.0)
+    if ([datetimeoffset]$Items[$middle]._time -lt $Time) {
+      $low = $middle + 1
+    } else {
+      $high = $middle
+    }
+  }
+
+  return $low
+}
+
+function Get-SortedTimeSlice {
+  param(
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Items,
+    [Parameter(Mandatory = $true)][datetimeoffset]$StartInclusive,
+    [Parameter(Mandatory = $true)][datetimeoffset]$EndExclusive
+  )
+
+  if ($Items.Count -eq 0 -or $EndExclusive -le $StartInclusive) {
+    return @()
+  }
+
+  $startIndex = Get-TimeLowerBound -Items $Items -Time $StartInclusive
+  $endIndex = Get-TimeLowerBound -Items $Items -Time $EndExclusive
+  $count = $endIndex - $startIndex
+  if ($count -le 0) {
+    return @()
+  }
+
+  $result = [object[]]::new($count)
+  [Array]::Copy($Items, $startIndex, $result, 0, $count)
+  return $result
 }
 
 function Read-AssetSnapshot {
@@ -223,17 +269,30 @@ function Get-FirstConfirmedReturn {
   param(
     [Parameter(Mandatory = $true)][datetimeoffset]$After,
     [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$HomeGpsAssets,
-    [AllowNull()][object]$Before = $null
+    [AllowNull()][object]$Before = $null,
+    [switch]$AssumeSorted
   )
 
-  $afterAssets = @(
-    $HomeGpsAssets |
-      Where-Object {
-        $_._time -gt $After -and
-        ($null -eq $Before -or $_._time -lt [datetimeoffset]$Before)
-      } |
-      Sort-Object _time
+  $orderedHomeAssets = @(
+    if ($AssumeSorted) {
+      $HomeGpsAssets
+    } else {
+      $HomeGpsAssets | Sort-Object _time
+    }
   )
+  if ($orderedHomeAssets.Count -eq 0) {
+    return $null
+  }
+
+  $startIndex = Get-TimeLowerBound `
+    -Items $orderedHomeAssets `
+    -Time $After.AddTicks(1)
+  $endIndex = $orderedHomeAssets.Count
+  if ($null -ne $Before) {
+    $endIndex = Get-TimeLowerBound `
+      -Items $orderedHomeAssets `
+      -Time ([datetimeoffset]$Before)
+  }
 
   $required = [int]$config.trips.returnHomeGpsAssets
   $requiredSpan = [double]$config.trips.returnConfirmationHours
@@ -242,27 +301,33 @@ function Get-FirstConfirmedReturn {
     $confirmationWindowHours = [double]$config.trips.returnConfirmationWindowHours
   }
 
-  for ($i = 0; $i -lt $afterAssets.Count; $i++) {
-    $first = $afterAssets[$i]
-    $window = @(
-      $afterAssets |
-        Where-Object {
-          $_._time -ge $first._time -and
-          ($_._time - $first._time).TotalHours -le $confirmationWindowHours
-        } |
-        Sort-Object _time
-    )
+  # Both the minimum-count index and the first point satisfying the required
+  # span move only forward. This preserves the former bounded-window behavior
+  # without rebuilding and sorting a window for every possible first point.
+  $spanIndex = $startIndex
+  for ($i = $startIndex; $i -lt $endIndex; $i++) {
+    $minimumCountIndex = $i + $required - 1
+    if ($minimumCountIndex -ge $endIndex) {
+      break
+    }
+    if ($spanIndex -lt $minimumCountIndex) {
+      $spanIndex = $minimumCountIndex
+    }
 
-    if ($window.Count -ge $required) {
-      # The old implementation inspected only the second photo when
-      # returnHomeGpsAssets=2.  A dense home burst at 0 h and 1 h followed by a
-      # photo at 7 h therefore failed a valid six-hour confirmation.  Any later
-      # observation in the same bounded window may complete the evidence.
-      for ($j = $required - 1; $j -lt $window.Count; $j++) {
-        if (($window[$j]._time - $first._time).TotalHours -ge $requiredSpan) {
-          return $first
-        }
-      }
+    $first = $orderedHomeAssets[$i]
+    while (
+      $spanIndex -lt $endIndex -and
+      ($orderedHomeAssets[$spanIndex]._time - $first._time).TotalHours -lt $requiredSpan
+    ) {
+      $spanIndex++
+    }
+
+    if (
+      $spanIndex -lt $endIndex -and
+      ($orderedHomeAssets[$spanIndex]._time - $first._time).TotalHours -le
+        $confirmationWindowHours
+    ) {
+      return $first
     }
   }
 
@@ -452,6 +517,56 @@ function Get-ForeignGapSummary {
   return @($gaps | Sort-Object hours -Descending)
 }
 
+function Invoke-PureEventAnalysis {
+  param([Parameter(Mandatory = $true)][object]$WorkItem)
+
+  $eventIgnoredGpsAssets = @($WorkItem.eventIgnoredGpsAssets)
+  $homeAssetsInsideForeignSpan = @($WorkItem.homeAssetsInsideForeignSpan)
+  $cluster = @($WorkItem.cluster)
+
+  $homeDaySummary = @()
+  if ($homeAssetsInsideForeignSpan.Count -gt 0) {
+    $homeDaySummary = @(
+      Get-DaySummary -InputAssets $homeAssetsInsideForeignSpan
+    )
+  }
+
+  return [pscustomobject]@{
+    clusterIndex = [int]$WorkItem.clusterIndex
+    ignoredGpsAssetIds = @(
+      $eventIgnoredGpsAssets |
+        ForEach-Object { [string]$_.id }
+    )
+    ignoredGpsCountries = @(
+      $eventIgnoredGpsAssets |
+        ForEach-Object { [string]$_.exifInfo.country } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Sort-Object -Unique
+    )
+    ignoredGpsCities = @(
+      $eventIgnoredGpsAssets |
+        ForEach-Object { [string]$_.exifInfo.city } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Sort-Object -Unique
+    )
+    foreignDaySummary = @(Get-DaySummary -InputAssets $cluster)
+    homeDaySummary = $homeDaySummary
+    foreignGapSummary = @(Get-ForeignGapSummary -ForeignAssets $cluster)
+    countries = @(
+      $cluster |
+        ForEach-Object { [string]$_.exifInfo.country } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Sort-Object -Unique
+    )
+    cities = @(
+      $cluster |
+        ForEach-Object { [string]$_.exifInfo.city } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        Sort-Object -Unique
+    )
+  }
+}
+
 function Get-TemporalSessions {
   param(
     [Parameter(Mandatory = $true)][object[]]$InputAssets,
@@ -529,14 +644,23 @@ function Get-NearestAnchorMinutes {
     [Parameter(Mandatory = $true)][object[]]$Anchors
   )
 
+  if ($Anchors.Count -eq 0) {
+    return [double]::PositiveInfinity
+  }
+
+  # All callers pass the detector's time-ordered slices. Only the neighbours
+  # around the insertion point can be nearest in time.
+  $insertionIndex = Get-TimeLowerBound -Items $Anchors -Time $Time
   $nearest = [double]::PositiveInfinity
-  foreach ($anchor in $Anchors) {
-    $distance = [Math]::Abs(($Time - $anchor._time).TotalMinutes)
+  foreach ($index in @(($insertionIndex - 1), $insertionIndex)) {
+    if ($index -lt 0 -or $index -ge $Anchors.Count) {
+      continue
+    }
+    $distance = [Math]::Abs(($Time - $Anchors[$index]._time).TotalMinutes)
     if ($distance -lt $nearest) {
       $nearest = $distance
     }
   }
-
   return $nearest
 }
 
@@ -2250,17 +2374,23 @@ function Get-TripBoundaryDecision {
     [double]$MinimumBoundaryGapHours = 12,
     [double]$MinimumTravelBufferHours = 1,
     [double]$ConfirmedHomeSpanHours = 4,
-    [double]$HardSplitGapHours = 168
+    [double]$HardSplitGapHours = 168,
+    [switch]$AssumeSorted
   )
 
   $gapHours = ($NextForeign._time - $PreviousForeign._time).TotalHours
+  $orderedHomeAssets = @(
+    if ($AssumeSorted) {
+      $HomeGpsAssets
+    } else {
+      $HomeGpsAssets | Sort-Object _time
+    }
+  )
   $homeBetween = @(
-    $HomeGpsAssets |
-      Where-Object {
-        $_._time -gt $PreviousForeign._time -and
-        $_._time -lt $NextForeign._time
-      } |
-      Sort-Object _time
+    Get-SortedTimeSlice `
+      -Items $orderedHomeAssets `
+      -StartInclusive $PreviousForeign._time.AddTicks(1) `
+      -EndExclusive $NextForeign._time
   )
   $homeSessions = @()
   if ($homeBetween.Count -gt 0) {
@@ -2704,7 +2834,8 @@ foreach ($foreignAsset in $foreignGpsAssets) {
     -MinimumBoundaryGapHours $minimumBoundaryGapHours `
     -MinimumTravelBufferHours $minimumTravelBufferHours `
     -ConfirmedHomeSpanHours $confirmedHomeSpanHours `
-    -HardSplitGapHours $hardSplitGapHours
+    -HardSplitGapHours $hardSplitGapHours `
+    -AssumeSorted
 
   if (
     $boundary.split -or
@@ -2792,9 +2923,39 @@ if ($null -ne $config.trips.PSObject.Properties['eventTailHours']) {
   $eventTailHours = [double]$config.trips.eventTailHours
 }
 
+$participantLinkMinutes = 90.0
+$participantMomentGapMinutes = 30.0
+$participantRouteSupportMinutes = 360.0
+$participantRouteSupportDistanceKm = 100.0
+$participantActiveSourceMinimumCaptureGroups = 3
+$participantActiveSourceMinimumSessions = 2
+if ($null -ne $config.trips.PSObject.Properties['participantLinkMinutes']) {
+  $participantLinkMinutes = [double]$config.trips.participantLinkMinutes
+}
+if ($null -ne $config.trips.PSObject.Properties['participantMomentGapMinutes']) {
+  $participantMomentGapMinutes = [double]$config.trips.participantMomentGapMinutes
+}
+if ($null -ne $config.trips.PSObject.Properties['participantRouteSupportMinutes']) {
+  $participantRouteSupportMinutes = [double]$config.trips.participantRouteSupportMinutes
+}
+if ($null -ne $config.trips.PSObject.Properties['participantRouteSupportDistanceKm']) {
+  $participantRouteSupportDistanceKm = [double]$config.trips.participantRouteSupportDistanceKm
+}
+if ($null -ne $config.trips.PSObject.Properties['participantActiveSourceMinimumCaptureGroups']) {
+  $participantActiveSourceMinimumCaptureGroups = [int]$config.trips.participantActiveSourceMinimumCaptureGroups
+}
+if ($null -ne $config.trips.PSObject.Properties['participantActiveSourceMinimumSessions']) {
+  $participantActiveSourceMinimumSessions = [int]$config.trips.participantActiveSourceMinimumSessions
+}
+
+# Boundary selection and all shared collection access stay sequential. The
+# resulting work items are immutable inputs for the optional pure analysis
+# phase below.
+$eventWorkItems = [Collections.Generic.List[object]]::new()
+
 for ($clusterIndex = 0; $clusterIndex -lt $candidateClusters.Count; $clusterIndex++) {
   $clusterInfo = $candidateClusters[$clusterIndex]
-  $cluster = @($clusterInfo.assets | Sort-Object _time)
+  $cluster = @($clusterInfo.assets)
   $firstForeign = $cluster[0]
   $lastForeign = $cluster[-1]
   $foreignSpanHours = [double]$clusterInfo.foreignSpanHours
@@ -2802,19 +2963,20 @@ for ($clusterIndex = 0; $clusterIndex -lt $candidateClusters.Count; $clusterInde
 
   $previousForeignEnd = $null
   if ($clusterIndex -gt 0) {
-    $previousCluster = @($candidateClusters[$clusterIndex - 1].assets | Sort-Object _time)
+    $previousCluster = @($candidateClusters[$clusterIndex - 1].assets)
     $previousForeignEnd = $previousCluster[-1]._time
   }
 
   $nextForeignStart = $null
   if ($clusterIndex + 1 -lt $candidateClusters.Count) {
-    $nextCluster = @($candidateClusters[$clusterIndex + 1].assets | Sort-Object _time)
+    $nextCluster = @($candidateClusters[$clusterIndex + 1].assets)
     $nextForeignStart = $nextCluster[0]._time
   }
 
   $returnParameters = @{
     After = $lastForeign._time
     HomeGpsAssets = $homeGpsAssets
+    AssumeSorted = $true
   }
   if ($null -ne $nextForeignStart) {
     $returnParameters.Before = $nextForeignStart
@@ -2855,87 +3017,163 @@ for ($clusterIndex = 0; $clusterIndex -lt $candidateClusters.Count; $clusterInde
   $eventEndExclusive = [datetimeoffset]$eventWindow.endExclusive
 
   $eventAssets = @(
-    $assets |
-      Where-Object { $_._time -ge $eventStart -and $_._time -lt $eventEndExclusive }
+    Get-SortedTimeSlice `
+      -Items $assets `
+      -StartInclusive $eventStart `
+      -EndExclusive $eventEndExclusive
   )
   $eventRawGpsAssets = @(
-    $gpsAssets |
-      Where-Object { $_._time -ge $eventStart -and $_._time -lt $eventEndExclusive }
+    Get-SortedTimeSlice `
+      -Items $gpsAssets `
+      -StartInclusive $eventStart `
+      -EndExclusive $eventEndExclusive
   )
   $eventRouteGpsAssets = @(
-    $gpsRouteAssets |
-      Where-Object { $_._time -ge $eventStart -and $_._time -lt $eventEndExclusive }
+    Get-SortedTimeSlice `
+      -Items $gpsRouteAssets `
+      -StartInclusive $eventStart `
+      -EndExclusive $eventEndExclusive
   )
   $eventIgnoredGpsAssets = @(
-    $gpsIgnoredAssets |
-      Where-Object { $_._time -ge $eventStart -and $_._time -lt $eventEndExclusive }
+    Get-SortedTimeSlice `
+      -Items $gpsIgnoredAssets `
+      -StartInclusive $eventStart `
+      -EndExclusive $eventEndExclusive
   )
   $eventGpsOutlierAssets = @(
-    $gpsOutlierAssets |
-      Where-Object { $_._time -ge $eventStart -and $_._time -lt $eventEndExclusive }
+    Get-SortedTimeSlice `
+      -Items $gpsOutlierAssets `
+      -StartInclusive $eventStart `
+      -EndExclusive $eventEndExclusive
   )
   $eventGpsAmbiguousAssets = @(
-    $gpsAmbiguousAssets |
-      Where-Object { $_._time -ge $eventStart -and $_._time -lt $eventEndExclusive }
-  )
-  $ignoredGpsAssetIds = @(
-    $eventIgnoredGpsAssets |
-      ForEach-Object { [string]$_.id }
-  )
-  $ignoredGpsCountries = @(
-    $eventIgnoredGpsAssets |
-      ForEach-Object { [string]$_.exifInfo.country } |
-      Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-      Sort-Object -Unique
-  )
-  $ignoredGpsCities = @(
-    $eventIgnoredGpsAssets |
-      ForEach-Object { [string]$_.exifInfo.city } |
-      Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-      Sort-Object -Unique
+    Get-SortedTimeSlice `
+      -Items $gpsAmbiguousAssets `
+      -StartInclusive $eventStart `
+      -EndExclusive $eventEndExclusive
   )
   $strictIntervalAssets = @(
-    $assets |
-      Where-Object {
-        $_._time -ge $firstForeign._time -and
-        $_._time -le $lastForeign._time
-      }
+    Get-SortedTimeSlice `
+      -Items $assets `
+      -StartInclusive $firstForeign._time `
+      -EndExclusive $lastForeign._time.AddTicks(1)
   )
   $homeAssetsInsideForeignSpan = @(
-    $homeGpsAssets |
-      Where-Object { $_._time -gt $firstForeign._time -and $_._time -lt $lastForeign._time }
+    Get-SortedTimeSlice `
+      -Items $homeGpsAssets `
+      -StartInclusive $firstForeign._time.AddTicks(1) `
+      -EndExclusive $lastForeign._time
   )
-  $foreignDaySummary = @(Get-DaySummary -InputAssets $cluster)
-  $homeDaySummary = @()
-  if ($homeAssetsInsideForeignSpan.Count -gt 0) {
-    $homeDaySummary = @(Get-DaySummary -InputAssets $homeAssetsInsideForeignSpan)
-  }
-  $foreignGapSummary = @(Get-ForeignGapSummary -ForeignAssets $cluster)
 
-  $participantLinkMinutes = 90.0
-  $participantMomentGapMinutes = 30.0
-  $participantRouteSupportMinutes = 360.0
-  $participantRouteSupportDistanceKm = 100.0
-  $participantActiveSourceMinimumCaptureGroups = 3
-  $participantActiveSourceMinimumSessions = 2
-  if ($null -ne $config.trips.PSObject.Properties['participantLinkMinutes']) {
-    $participantLinkMinutes = [double]$config.trips.participantLinkMinutes
+  $eventWorkItems.Add([pscustomobject]@{
+    clusterIndex = $clusterIndex
+    cluster = $cluster
+    firstForeign = $firstForeign
+    lastForeign = $lastForeign
+    foreignSpanHours = $foreignSpanHours
+    foreignSessions = $foreignSessions
+    returnEvidence = $returnEvidence
+    confirmedReturn = $confirmedReturn
+    nextForeignStart = $nextForeignStart
+    status = $status
+    closureReason = $closureReason
+    eventStart = $eventStart
+    eventEndExclusive = $eventEndExclusive
+    eventAssets = $eventAssets
+    eventRawGpsAssets = $eventRawGpsAssets
+    eventRouteGpsAssets = $eventRouteGpsAssets
+    eventIgnoredGpsAssets = $eventIgnoredGpsAssets
+    eventGpsOutlierAssets = $eventGpsOutlierAssets
+    eventGpsAmbiguousAssets = $eventGpsAmbiguousAssets
+    strictIntervalAssets = $strictIntervalAssets
+    homeAssetsInsideForeignSpan = $homeAssetsInsideForeignSpan
+  })
+}
+
+$eventAnalysisResults = @()
+$parallelEventAnalysis = (
+  $PlanningWorkers -gt 1 -and
+  $PSVersionTable.PSVersion.Major -ge 7 -and
+  $eventWorkItems.Count -gt 1
+)
+if ($PlanningWorkers -gt 1 -and $PSVersionTable.PSVersion.Major -lt 7) {
+  Write-Warning 'PlanningWorkers requires PowerShell 7; using deterministic sequential event analysis.'
+}
+
+if ($parallelEventAnalysis) {
+  Write-Host "Analyzing pure event summaries with $PlanningWorkers workers..."
+  $eventAnalysisWorkerDefinition = @(
+    'function Get-DaySummary {'
+    ${function:Get-DaySummary}.ToString()
+    '}'
+    'function Get-ForeignGapSummary {'
+    ${function:Get-ForeignGapSummary}.ToString()
+    '}'
+    'function Invoke-PureEventAnalysis {'
+    ${function:Invoke-PureEventAnalysis}.ToString()
+    '}'
+  ) -join [Environment]::NewLine
+
+  $eventAnalysisResults = @(
+    $eventWorkItems |
+      ForEach-Object -Parallel {
+        $workerDefinition = $using:eventAnalysisWorkerDefinition
+        . ([scriptblock]::Create($workerDefinition))
+        Invoke-PureEventAnalysis -WorkItem $_
+      } -ThrottleLimit $PlanningWorkers
+  )
+} else {
+  foreach ($workItem in $eventWorkItems) {
+    $eventAnalysisResults += Invoke-PureEventAnalysis -WorkItem $workItem
   }
-  if ($null -ne $config.trips.PSObject.Properties['participantMomentGapMinutes']) {
-    $participantMomentGapMinutes = [double]$config.trips.participantMomentGapMinutes
+}
+
+$eventAnalysisByClusterIndex = @{}
+foreach ($analysisResult in @($eventAnalysisResults | Sort-Object clusterIndex)) {
+  $analysisKey = [string][int]$analysisResult.clusterIndex
+  if ($eventAnalysisByClusterIndex.ContainsKey($analysisKey)) {
+    throw "Pure event analysis returned duplicate cluster index '$analysisKey'."
   }
-  if ($null -ne $config.trips.PSObject.Properties['participantRouteSupportMinutes']) {
-    $participantRouteSupportMinutes = [double]$config.trips.participantRouteSupportMinutes
-  }
-  if ($null -ne $config.trips.PSObject.Properties['participantRouteSupportDistanceKm']) {
-    $participantRouteSupportDistanceKm = [double]$config.trips.participantRouteSupportDistanceKm
-  }
-  if ($null -ne $config.trips.PSObject.Properties['participantActiveSourceMinimumCaptureGroups']) {
-    $participantActiveSourceMinimumCaptureGroups = [int]$config.trips.participantActiveSourceMinimumCaptureGroups
-  }
-  if ($null -ne $config.trips.PSObject.Properties['participantActiveSourceMinimumSessions']) {
-    $participantActiveSourceMinimumSessions = [int]$config.trips.participantActiveSourceMinimumSessions
-  }
+  $eventAnalysisByClusterIndex[$analysisKey] = $analysisResult
+}
+if ($eventAnalysisByClusterIndex.Count -ne $eventWorkItems.Count) {
+  throw 'Pure event analysis did not return exactly one result for every fixed event boundary.'
+}
+
+# Merge by the original cluster index. Event numbering, suppression state and
+# report writes remain single-threaded and deterministic.
+foreach ($workItem in $eventWorkItems) {
+  $clusterIndex = [int]$workItem.clusterIndex
+  $analysisResult = $eventAnalysisByClusterIndex[[string]$clusterIndex]
+  $cluster = @($workItem.cluster)
+  $firstForeign = $workItem.firstForeign
+  $lastForeign = $workItem.lastForeign
+  $foreignSpanHours = [double]$workItem.foreignSpanHours
+  $foreignSessions = @($workItem.foreignSessions)
+  $returnEvidence = $workItem.returnEvidence
+  $confirmedReturn = $workItem.confirmedReturn
+  $nextForeignStart = $workItem.nextForeignStart
+  $status = [string]$workItem.status
+  $closureReason = [string]$workItem.closureReason
+  $eventStart = [datetimeoffset]$workItem.eventStart
+  $eventEndExclusive = [datetimeoffset]$workItem.eventEndExclusive
+  $eventAssets = @($workItem.eventAssets)
+  $eventRawGpsAssets = @($workItem.eventRawGpsAssets)
+  $eventRouteGpsAssets = @($workItem.eventRouteGpsAssets)
+  $eventIgnoredGpsAssets = @($workItem.eventIgnoredGpsAssets)
+  $eventGpsOutlierAssets = @($workItem.eventGpsOutlierAssets)
+  $eventGpsAmbiguousAssets = @($workItem.eventGpsAmbiguousAssets)
+  $strictIntervalAssets = @($workItem.strictIntervalAssets)
+  $homeAssetsInsideForeignSpan = @($workItem.homeAssetsInsideForeignSpan)
+  $ignoredGpsAssetIds = @($analysisResult.ignoredGpsAssetIds)
+  $ignoredGpsCountries = @($analysisResult.ignoredGpsCountries)
+  $ignoredGpsCities = @($analysisResult.ignoredGpsCities)
+  $foreignDaySummary = @($analysisResult.foreignDaySummary)
+  $homeDaySummary = @($analysisResult.homeDaySummary)
+  $foreignGapSummary = @($analysisResult.foreignGapSummary)
+  $countries = @($analysisResult.countries)
+  $cities = @($analysisResult.cities)
+
   $participantInference = Get-ParticipantInference `
     -StrictIntervalAssets $strictIntervalAssets `
     -BroadIntervalAssets $eventAssets `
@@ -2985,19 +3223,6 @@ for ($clusterIndex = 0; $clusterIndex -lt $candidateClusters.Count; $clusterInde
         }
       }
   )
-  $countries = @(
-    $cluster |
-      ForEach-Object { [string]$_.exifInfo.country } |
-      Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-      Sort-Object -Unique
-  )
-  $cities = @(
-    $cluster |
-      ForEach-Object { [string]$_.exifInfo.city } |
-      Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-      Sort-Object -Unique
-  )
-
   $durationHours = $foreignSpanHours
   $tripType = Get-TripType -DurationHours $durationHours -Countries $countries -Cities $cities
   $touchedMonths = Get-TouchedMonths -Start $firstForeign._time -End $lastForeign._time

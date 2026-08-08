@@ -1,6 +1,6 @@
 FROM mcr.microsoft.com/powershell:7.4-debian-12
 
-ARG BUILD_VERSION="0.1.0"
+ARG BUILD_VERSION="0.2.0"
 ARG BUILD_ARCH="amd64"
 
 LABEL \

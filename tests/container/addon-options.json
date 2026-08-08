@@ -48,6 +48,7 @@
     "minimum_monthly_assets": 15
   },
   "runtime": {
+    "planning_workers": 2,
     "nice_level": 10,
     "ionice_idle": true
   }

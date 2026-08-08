@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- Add planning phase heartbeat logs with elapsed time so long-running work remains visible.
+- Add configurable `planning_workers` concurrency from 1 to 3 for PowerShell 7 planning.
+- Speed up trip and monthly-album planning with indexed time-window lookups and deterministic parallel summaries.
+- Batch SQLite asset writes to reduce transaction overhead during metadata scans.
+
 ## 0.1.0
 
 - Initial experimental Home Assistant app release.

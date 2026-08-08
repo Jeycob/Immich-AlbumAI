@@ -23,6 +23,7 @@ ACTIVE_MEMBERSHIP_DIGEST_KEY = "scanner.active-membership-digest"
 LAST_FULL_SCAN_KEY = "scanner.last-full-scan-utc"
 SCANNER_PENDING_PLANNING_KEY = "scanner.pending-planning"
 DEFAULT_OVERLAP = timedelta(minutes=10)
+DEFAULT_WRITE_BATCH_SIZE = 500
 
 
 class UnsupportedImmichVersion(RuntimeError):
@@ -214,14 +215,27 @@ class AssetScanner:
         *,
         overlap: timedelta = DEFAULT_OVERLAP,
         preview_parameters: Mapping[str, Any] | None = None,
+        write_batch_size: int | None = None,
     ) -> None:
         if overlap < timedelta(0):
             raise ValueError("overlap cannot be negative")
+        resolved_batch_size = (
+            getattr(client, "page_size", DEFAULT_WRITE_BATCH_SIZE)
+            if write_batch_size is None
+            else write_batch_size
+        )
+        try:
+            resolved_batch_size = int(resolved_batch_size)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("write_batch_size must be a positive integer") from exc
+        if resolved_batch_size < 1:
+            raise ValueError("write_batch_size must be a positive integer")
         self.client = client
         self.asset_store = asset_store
         self.controller_state = controller_state
         self.overlap = overlap
         self.preview_parameters = dict(preview_parameters or {})
+        self.write_batch_size = resolved_batch_size
 
     def validate_server(self) -> ServerIdentity:
         version_response = self.client.get_server_version()
@@ -278,14 +292,23 @@ class AssetScanner:
                 visibility="timeline",
             )
             with self.asset_store.full_scan(identity.fingerprint) as session:
+                write_batch: list[Mapping[str, Any]] = []
                 for asset in self.client.iter_metadata(query):
                     scanned_count += 1
                     if _asset_owner_id(asset) != identity.user_id:
                         continue
                     owner_asset_count += 1
-                    session.stage_asset(
-                        asset, preview_parameters=self.preview_parameters
-                    )
+                    write_batch.append(asset)
+                    if len(write_batch) >= self.write_batch_size:
+                        session.stage_assets(
+                            write_batch,
+                            preview_parameters=self.preview_parameters,
+                        )
+                        write_batch = []
+                session.stage_assets(
+                    write_batch,
+                    preview_parameters=self.preview_parameters,
+                )
         else:
             cursor_time = _parse_time(cursor)
             updated_after = _format_time(cursor_time - self.overlap)
@@ -294,16 +317,36 @@ class AssetScanner:
                 updated_before=cutoff_text,
                 with_deleted=True,
             )
-            for asset in self.client.iter_metadata(query):
-                scanned_count += 1
-                if _asset_owner_id(asset) != identity.user_id:
-                    continue
-                owner_asset_count += 1
-                self.asset_store.upsert_asset(
+            write_batch = []
+            try:
+                for asset in self.client.iter_metadata(query):
+                    scanned_count += 1
+                    if _asset_owner_id(asset) != identity.user_id:
+                        continue
+                    owner_asset_count += 1
+                    write_batch.append(asset)
+                    if len(write_batch) >= self.write_batch_size:
+                        batch_to_write, write_batch = write_batch, []
+                        self.asset_store.upsert_assets(
+                            identity.fingerprint,
+                            batch_to_write,
+                            preview_parameters=self.preview_parameters,
+                        )
+            except BaseException:
+                # Incremental scans intentionally retain every observation
+                # yielded before an API/page failure. The durable cursor is not
+                # advanced, so the next scan safely replays the overlap.
+                self.asset_store.upsert_assets(
                     identity.fingerprint,
-                    asset,
+                    write_batch,
                     preview_parameters=self.preview_parameters,
                 )
+                raise
+            self.asset_store.upsert_assets(
+                identity.fingerprint,
+                write_batch,
+                preview_parameters=self.preview_parameters,
+            )
 
         after_records = self.asset_store.list_assets(identity.fingerprint)
         after_by_id = {record.asset_id: record for record in after_records}
@@ -403,6 +446,7 @@ Scanner = AssetScanner
 __all__ = [
     "ACTIVE_MEMBERSHIP_DIGEST_KEY",
     "DEFAULT_OVERLAP",
+    "DEFAULT_WRITE_BATCH_SIZE",
     "INCREMENTAL_CURSOR_KEY",
     "LAST_FULL_SCAN_KEY",
     "SCANNER_PENDING_PLANNING_KEY",

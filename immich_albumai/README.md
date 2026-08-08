@@ -8,7 +8,8 @@ The app defaults to `dry-run`. It never deletes albums, original assets, or file
 
 - Periodic incremental scans plus a conservative daily full scan.
 - Debounced planning so a phone upload does not trigger repeated heavy work.
-- Structured activity and error messages in the Home Assistant app log.
+- Structured activity, elapsed-time progress, and error messages in the Home Assistant app log.
+- Configurable trip-analysis parallelism from one to three workers; two by default.
 - Persistent scan, plan, and reconciliation state in the app's `/data` volume.
 - `disabled`, `dry-run`, `add-only`, and guarded `managed-sync` modes.
 - Read-only status page through Home Assistant ingress and a native container health check.

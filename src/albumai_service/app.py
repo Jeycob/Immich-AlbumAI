@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 import threading
+import time
 import traceback
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -184,12 +185,29 @@ class AlbumAiService:
             publication_directory=config.data_directory / "service-runs",
             current_plan_path=self.current_directory / "album-plan.json",
             include_current_month=config.include_current_month,
+            planning_workers=config.planning_worker_count,
             run_retention_count=config.planning_run_retention_count,
             timeout_seconds=4 * 60 * 60,
             cancel_event=self.stop_event,
             termination_grace_seconds=5,
+            phase_event_callback=self._planning_phase_event,
         )
         self.configuration_digest = _configuration_digest(config, self.repository_root)
+
+    def _planning_phase_event(self, event: str, fields: dict[str, Any]) -> None:
+        phase = str(fields.get("phase") or "")
+        elapsed = fields.get("elapsedSeconds")
+        if event == "planning-phase-complete":
+            self.health.update(
+                planningPhase=None,
+                planningPhaseElapsedSeconds=None,
+            )
+        else:
+            self.health.update(
+                planningPhase=phase or None,
+                planningPhaseElapsedSeconds=elapsed,
+            )
+        _log(event, **fields)
 
     def close(self) -> None:
         self.controller_state.close()
@@ -1010,6 +1028,7 @@ class AlbumAiService:
                     timezone="UTC",
                 )
             if now >= next_poll:
+                scan_started = time.monotonic()
                 try:
                     full = self._full_scan_due(server, now)
                     scan_type = "full" if full else "incremental"
@@ -1026,6 +1045,7 @@ class AlbumAiService:
                         previewChanges=result.preview_changed_count,
                         hardRemovals=len(result.hard_removed_asset_ids),
                         planningRequired=result.requires_planning,
+                        elapsedSeconds=round(time.monotonic() - scan_started, 3),
                     )
                     if result.requires_planning:
                         if not self._consume_scanner_planning_request(
@@ -1048,7 +1068,11 @@ class AlbumAiService:
                     )
                 except Exception as exc:
                     self.health.update(status="degraded", lastError=str(exc))
-                    _log("metadata-scan-failed", error=str(exc))
+                    _log(
+                        "metadata-scan-failed",
+                        error=str(exc),
+                        elapsedSeconds=round(time.monotonic() - scan_started, 3),
+                    )
                 next_poll = utc_now() + timedelta(
                     seconds=self.config.scheduler.poll_interval_seconds
                 )
@@ -1111,8 +1135,41 @@ class AlbumAiService:
                             continue
                         current, previous_active = persisted
                     self.controller_state.replace_logical_plans(server, current)
-                    results = self._reconcile_cycle(
-                        server, current, previous_active
+                    self._planning_phase_event(
+                        "planning-phase-started",
+                        {
+                            "phase": "reconcile",
+                            "elapsedSeconds": 0.0,
+                        },
+                    )
+                    reconcile_started = time.monotonic()
+                    try:
+                        results = self._reconcile_cycle(
+                            server, current, previous_active
+                        )
+                    except Exception:
+                        self._planning_phase_event(
+                            "planning-phase-complete",
+                            {
+                                "phase": "reconcile",
+                                "elapsedSeconds": round(
+                                    time.monotonic() - reconcile_started, 3
+                                ),
+                                "returnCode": 1,
+                                "outcome": "failed",
+                            },
+                        )
+                        raise
+                    self._planning_phase_event(
+                        "planning-phase-complete",
+                        {
+                            "phase": "reconcile",
+                            "elapsedSeconds": round(
+                                time.monotonic() - reconcile_started, 3
+                            ),
+                            "returnCode": 0,
+                            "outcome": "succeeded",
+                        },
                     )
                     blocked = [result for result in results if result.status == "blocked"]
                     safety_stops = [

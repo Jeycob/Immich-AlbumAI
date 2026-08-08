@@ -82,7 +82,11 @@ def valid_options() -> dict[str, object]:
             "carry_suppressed_monthly_candidates_forward": True,
             "minimum_monthly_assets": 15,
         },
-        "runtime": {"nice_level": 10, "ionice_idle": True},
+        "runtime": {
+            "planning_workers": 2,
+            "nice_level": 10,
+            "ionice_idle": True,
+        },
     }
 
 
@@ -133,6 +137,8 @@ class AddonOptionsTests(unittest.TestCase):
         )
         self.assertEqual(prepared.nice_level, 10)
         self.assertTrue(prepared.ionice_idle)
+        self.assertEqual(prepared.service_config["planning"]["workerCount"], 2)
+        self.assertEqual(prepared.summary["planningWorkers"], 2)
 
     def test_secret_is_not_embedded_in_generated_json_or_summary(self) -> None:
         prepared = self.prepare()
@@ -253,6 +259,16 @@ class AddonOptionsTests(unittest.TestCase):
             AddonConfigurationError, "maximum_debounce_minutes"
         ):
             self.prepare(options)
+
+    def test_rejects_planning_workers_outside_supported_range(self) -> None:
+        for value in (0, 4, True, "2"):
+            with self.subTest(value=value):
+                options = valid_options()
+                options["runtime"]["planning_workers"] = value  # type: ignore[index]
+                with self.assertRaisesRegex(
+                    AddonConfigurationError, "planning_workers"
+                ):
+                    self.prepare(options)
 
     def test_invalid_validation_does_not_overwrite_last_runtime_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

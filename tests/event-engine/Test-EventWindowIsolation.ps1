@@ -287,8 +287,11 @@ Assert-True `
   ([regex]::IsMatch($source, '-BroadIntervalAssets\s+\$eventAssets')) `
   'production wiring: participant inference does not use bounded eventAssets.'
 Assert-True `
-  ([regex]::IsMatch($source, '\$_\._time\s+-lt\s+\$eventEndExclusive')) `
-  'production wiring: event assets are not selected with the half-open end.'
+  ([regex]::IsMatch(
+    $source,
+    '(?s)\$eventAssets\s*=\s*@\(\s*Get-SortedTimeSlice.*?-Items\s+\$assets.*?-StartInclusive\s+\$eventStart.*?-EndExclusive\s+\$eventEndExclusive'
+  )) `
+  'production wiring: event assets are not selected by the indexed half-open time slice.'
 Assert-True `
   ([regex]::IsMatch($plannerSource, "PSObject\.Properties\['eventWindowStart'\]")) `
   'planner wiring: planner does not consume detector eventWindowStart.'
@@ -296,8 +299,11 @@ Assert-True `
   ([regex]::IsMatch($plannerSource, "PSObject\.Properties\['eventWindowEndExclusive'\]")) `
   'planner wiring: planner does not consume detector eventWindowEndExclusive.'
 Assert-True `
-  ([regex]::IsMatch($plannerSource, '\$_\._time\s+-ge\s+\$windowStart\s+-and\s+\$_\._time\s+-lt\s+\$windowEndExclusive')) `
-  'planner wiring: planner does not apply the detector half-open event window.'
+  ([regex]::IsMatch(
+    $plannerSource,
+    '(?s)\$candidateAssets\s*=\s*@\(\s*Get-SortedTimeSlice.*?-Items\s+\$assets.*?-StartInclusive\s+\$windowStart.*?-EndExclusive\s+\$windowEndExclusive'
+  )) `
+  'planner wiring: planner does not apply the detector half-open window through the indexed slice.'
 Assert-True `
   ([regex]::IsMatch($plannerSource, "(?m)^\s*order\s*=\s*'asc'\s*$")) `
   'planner wiring: Immich metadata order must use the lowercase API enum.'

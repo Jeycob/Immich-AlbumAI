@@ -231,12 +231,15 @@ class PlanningPipeline:
         publication_directory: str | Path,
         powershell_executable: str = "pwsh",
         include_current_month: bool = False,
+        planning_workers: int = 1,
         current_plan_path: str | Path | None = None,
         run_retention_count: int = 30,
         timeout_seconds: int | None = None,
         cancel_event: threading.Event | None = None,
         termination_grace_seconds: float = 5.0,
         process_factory: Callable[..., subprocess.Popen[str]] = subprocess.Popen,
+        phase_event_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        progress_interval_seconds: float = 30.0,
     ) -> None:
         self.find_script_path = Path(find_script_path).expanduser().resolve()
         self.plan_script_path = Path(plan_script_path).expanduser().resolve()
@@ -251,6 +254,11 @@ class PlanningPipeline:
         )
         self.powershell_executable = str(powershell_executable)
         self.include_current_month = bool(include_current_month)
+        if isinstance(planning_workers, bool) or not isinstance(planning_workers, int):
+            raise ValueError("planning_workers must be an integer")
+        if not 1 <= planning_workers <= 3:
+            raise ValueError("planning_workers must be from 1 to 3")
+        self.planning_workers = planning_workers
         if isinstance(run_retention_count, bool) or not isinstance(
             run_retention_count, int
         ):
@@ -264,6 +272,10 @@ class PlanningPipeline:
             raise ValueError("termination_grace_seconds must be positive")
         self.termination_grace_seconds = float(termination_grace_seconds)
         self.process_factory = process_factory
+        self.phase_event_callback = phase_event_callback
+        if progress_interval_seconds <= 0:
+            raise ValueError("progress_interval_seconds must be positive")
+        self.progress_interval_seconds = float(progress_interval_seconds)
         self._lock = threading.Lock()
 
         for path, label in (
@@ -339,13 +351,30 @@ class PlanningPipeline:
         ]
         if planner and self.include_current_month:
             command.append("-IncludeCurrentMonth")
+        if not planner:
+            command.extend(["-PlanningWorkers", str(self.planning_workers)])
         return command
+
+    def _emit_phase_event(self, event: str, **fields: Any) -> None:
+        if self.phase_event_callback is None:
+            return
+        try:
+            self.phase_event_callback(event, fields)
+        except Exception:
+            # Observability must never change planning behavior.
+            LOGGER.exception("Planning phase event callback failed")
 
     def _run_phase(
         self, phase: str, command: list[str], workspace: Path
     ) -> subprocess.CompletedProcess[str]:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise PipelineCancelledError(phase)
+        started = time.monotonic()
+        self._emit_phase_event(
+            "planning-phase-started",
+            phase=phase,
+            elapsedSeconds=0.0,
+        )
         process_options: dict[str, Any] = {
             "cwd": str(workspace),
             "stdout": subprocess.PIPE,
@@ -354,11 +383,36 @@ class PlanningPipeline:
         }
         if os.name == "posix":
             process_options["start_new_session"] = True
-        process = self.process_factory(command, **process_options)
+        try:
+            process = self.process_factory(command, **process_options)
+        except BaseException:
+            self._emit_phase_event(
+                "planning-phase-complete",
+                phase=phase,
+                elapsedSeconds=round(time.monotonic() - started, 3),
+                returnCode=None,
+                outcome="start-failed",
+            )
+            raise
         process_group = os.name == "posix" and isinstance(
             process, subprocess.Popen
         )
-        started = time.monotonic()
+        next_progress = started + self.progress_interval_seconds
+        completion_emitted = False
+
+        def complete(return_code: int | None, outcome: str) -> None:
+            nonlocal completion_emitted
+            if completion_emitted:
+                return
+            completion_emitted = True
+            self._emit_phase_event(
+                "planning-phase-complete",
+                phase=phase,
+                elapsedSeconds=round(time.monotonic() - started, 3),
+                returnCode=return_code,
+                outcome=outcome,
+            )
+
         try:
             while True:
                 if self.cancel_event is not None and self.cancel_event.is_set():
@@ -366,6 +420,7 @@ class PlanningPipeline:
                         process, process_group=process_group
                     )
                     self._write_phase_logs(phase, workspace, stdout, stderr)
+                    complete(process.poll(), "cancelled")
                     raise PipelineCancelledError(phase)
 
                 wait_seconds = 0.25
@@ -376,6 +431,7 @@ class PlanningPipeline:
                             process, process_group=process_group
                         )
                         self._write_phase_logs(phase, workspace, stdout, stderr)
+                        complete(process.poll(), "timeout")
                         raise subprocess.TimeoutExpired(
                             command,
                             self.timeout_seconds,
@@ -387,13 +443,24 @@ class PlanningPipeline:
                     stdout, stderr = process.communicate(timeout=wait_seconds)
                     break
                 except subprocess.TimeoutExpired:
+                    current = time.monotonic()
+                    if current >= next_progress:
+                        self._emit_phase_event(
+                            "planning-phase-progress",
+                            phase=phase,
+                            elapsedSeconds=round(current - started, 3),
+                        )
+                        while next_progress <= current:
+                            next_progress += self.progress_interval_seconds
                     continue
             if self.cancel_event is not None and self.cancel_event.is_set():
                 self._write_phase_logs(phase, workspace, stdout, stderr)
+                complete(process.poll(), "cancelled")
                 raise PipelineCancelledError(phase)
         except BaseException:
             if process.poll() is None:
                 self._stop_process(process, process_group=process_group)
+            complete(process.poll(), "failed")
             raise
 
         completed = subprocess.CompletedProcess(
@@ -405,6 +472,10 @@ class PlanningPipeline:
         stdout = str(completed.stdout or "")
         stderr = str(completed.stderr or "")
         self._write_phase_logs(phase, workspace, stdout, stderr)
+        complete(
+            int(completed.returncode),
+            "succeeded" if completed.returncode == 0 else "failed",
+        )
         if completed.returncode != 0:
             raise PipelineExecutionError(
                 phase, command, int(completed.returncode), stdout, stderr

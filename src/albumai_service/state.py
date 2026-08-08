@@ -9,7 +9,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from .fingerprints import (
     AssetFingerprints,
@@ -65,9 +65,18 @@ class FullScanSession:
         asset: Mapping[str, Any],
         preview_parameters: Mapping[str, Any] | None = None,
     ) -> None:
-        self._store.stage_full_scan_asset(
+        self.stage_assets((asset,), preview_parameters=preview_parameters)
+
+    def stage_assets(
+        self,
+        assets: Iterable[Mapping[str, Any]],
+        preview_parameters: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Stage one fetched page in a single durable transaction."""
+
+        return self._store.stage_full_scan_assets(
             self.scan_id,
-            asset,
+            assets,
             preview_parameters=preview_parameters,
         )
 
@@ -259,84 +268,123 @@ class AssetStateStore:
         asset: Mapping[str, Any],
         preview_parameters: Mapping[str, Any] | None = None,
     ) -> AssetChange:
-        server = self._validate_server_fingerprint(server_fingerprint)
-        asset_id, metadata_json, fingerprints = self._prepare_asset(
-            asset, preview_parameters
+        changes = self.upsert_assets(
+            server_fingerprint,
+            (asset,),
+            preview_parameters=preview_parameters,
         )
+        if len(changes) != 1:
+            raise RuntimeError("single-asset upsert did not produce one change")
+        return changes[0]
+
+    def upsert_assets(
+        self,
+        server_fingerprint: str,
+        assets: Iterable[Mapping[str, Any]],
+        preview_parameters: Mapping[str, Any] | None = None,
+    ) -> list[AssetChange]:
+        """Upsert a fetched page atomically using the store's single writer."""
+
+        server = self._validate_server_fingerprint(server_fingerprint)
+        # Prepare every row before opening the write transaction. Invalid
+        # metadata therefore cannot leave a partially applied page behind,
+        # and fingerprint work does not lengthen the SQLite writer lock.
+        prepared_assets = [
+            self._prepare_asset(asset, preview_parameters) for asset in assets
+        ]
+        if not prepared_assets:
+            return []
+
+        changes: list[AssetChange] = []
         with self._transaction():
             self._ensure_server(server)
-            previous = self._connection.execute(
-                "SELECT * FROM assets WHERE server_fingerprint = ? AND asset_id = ?",
-                (server, asset_id),
-            ).fetchone()
             generation_row = self._connection.execute(
                 "SELECT completed_full_generation FROM server_state "
                 "WHERE server_fingerprint = ?",
                 (server,),
             ).fetchone()
             generation = int(generation_row["completed_full_generation"])
-            last_seen = (
-                int(previous["last_seen_full_generation"])
-                if previous is not None
-                else generation
-            )
-            self._connection.execute(
-                """
-                INSERT INTO assets(
-                    server_fingerprint, asset_id,
-                    membership_fingerprint_version, membership_fingerprint,
-                    preview_fingerprint_version, preview_fingerprint,
-                    metadata_json, last_seen_full_generation
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(server_fingerprint, asset_id) DO UPDATE SET
-                    membership_fingerprint_version = excluded.membership_fingerprint_version,
-                    membership_fingerprint = excluded.membership_fingerprint,
-                    preview_fingerprint_version = excluded.preview_fingerprint_version,
-                    preview_fingerprint = excluded.preview_fingerprint,
-                    metadata_json = excluded.metadata_json,
-                    last_seen_full_generation = excluded.last_seen_full_generation
-                """,
-                (
-                    server,
-                    asset_id,
-                    fingerprints.membership.version,
-                    fingerprints.membership.digest,
-                    fingerprints.preview.version,
-                    fingerprints.preview.digest,
-                    metadata_json,
-                    last_seen,
-                ),
-            )
-            # Any successful metadata observation proves the asset has
-            # reappeared. Reset a prior full-scan absence so only genuinely
-            # consecutive misses can confirm a hard removal.
-            self._connection.execute(
-                "DELETE FROM full_scan_absences "
-                "WHERE server_fingerprint=? AND asset_id=?",
-                (server, asset_id),
-            )
+            for asset_id, metadata_json, fingerprints in prepared_assets:
+                # Keep row-by-row comparison semantics inside one transaction.
+                # If an input page unexpectedly repeats an ID, the later entry
+                # is compared with the earlier entry just written by this page.
+                previous = self._connection.execute(
+                    "SELECT * FROM assets "
+                    "WHERE server_fingerprint = ? AND asset_id = ?",
+                    (server, asset_id),
+                ).fetchone()
+                last_seen = (
+                    int(previous["last_seen_full_generation"])
+                    if previous is not None
+                    else generation
+                )
+                self._connection.execute(
+                    """
+                    INSERT INTO assets(
+                        server_fingerprint, asset_id,
+                        membership_fingerprint_version, membership_fingerprint,
+                        preview_fingerprint_version, preview_fingerprint,
+                        metadata_json, last_seen_full_generation
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(server_fingerprint, asset_id) DO UPDATE SET
+                        membership_fingerprint_version = excluded.membership_fingerprint_version,
+                        membership_fingerprint = excluded.membership_fingerprint,
+                        preview_fingerprint_version = excluded.preview_fingerprint_version,
+                        preview_fingerprint = excluded.preview_fingerprint,
+                        metadata_json = excluded.metadata_json,
+                        last_seen_full_generation = excluded.last_seen_full_generation
+                    """,
+                    (
+                        server,
+                        asset_id,
+                        fingerprints.membership.version,
+                        fingerprints.membership.digest,
+                        fingerprints.preview.version,
+                        fingerprints.preview.digest,
+                        metadata_json,
+                        last_seen,
+                    ),
+                )
+                # Any successful metadata observation proves the asset has
+                # reappeared. Reset a prior full-scan absence so only genuinely
+                # consecutive misses can confirm a hard removal.
+                self._connection.execute(
+                    "DELETE FROM full_scan_absences "
+                    "WHERE server_fingerprint=? AND asset_id=?",
+                    (server, asset_id),
+                )
 
-        created = previous is None
-        membership_changed = created or (
-            previous["membership_fingerprint_version"]
-            != fingerprints.membership.version
-            or previous["membership_fingerprint"] != fingerprints.membership.digest
-        )
-        preview_changed = created or (
-            previous["preview_fingerprint_version"] != fingerprints.preview.version
-            or previous["preview_fingerprint"] != fingerprints.preview.digest
-        )
-        metadata_changed = created or previous["metadata_json"] != metadata_json
-        record = self.get_asset(server, asset_id)
-        if record is None:
-            raise RuntimeError("asset disappeared immediately after upsert")
-        return AssetChange(
-            created=created,
-            membership_changed=membership_changed,
-            preview_changed=preview_changed,
-            metadata_changed=metadata_changed,
-            record=record,
-        )
+                created = previous is None
+                changes.append(
+                    AssetChange(
+                        created=created,
+                        membership_changed=created
+                        or (
+                            previous["membership_fingerprint_version"]
+                            != fingerprints.membership.version
+                            or previous["membership_fingerprint"]
+                            != fingerprints.membership.digest
+                        ),
+                        preview_changed=created
+                        or (
+                            previous["preview_fingerprint_version"]
+                            != fingerprints.preview.version
+                            or previous["preview_fingerprint"]
+                            != fingerprints.preview.digest
+                        ),
+                        metadata_changed=created
+                        or previous["metadata_json"] != metadata_json,
+                        record=AssetRecord(
+                            server_fingerprint=server,
+                            asset_id=asset_id,
+                            membership_fingerprint=fingerprints.membership,
+                            preview_fingerprint=fingerprints.preview,
+                            metadata=json.loads(metadata_json),
+                            last_seen_full_generation=last_seen,
+                        ),
+                    )
+                )
+        return changes
 
     def get_asset(
         self, server_fingerprint: str, asset_id: str
@@ -418,9 +466,26 @@ class AssetStateStore:
         asset: Mapping[str, Any],
         preview_parameters: Mapping[str, Any] | None = None,
     ) -> None:
-        asset_id, metadata_json, fingerprints = self._prepare_asset(
-            asset, preview_parameters
+        self.stage_full_scan_assets(
+            scan_id,
+            (asset,),
+            preview_parameters=preview_parameters,
         )
+
+    def stage_full_scan_assets(
+        self,
+        scan_id: str,
+        assets: Iterable[Mapping[str, Any]],
+        preview_parameters: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Stage a fetched full-scan page in one atomic transaction."""
+
+        prepared_assets = [
+            self._prepare_asset(asset, preview_parameters) for asset in assets
+        ]
+        if not prepared_assets:
+            return 0
+
         with self._transaction():
             scan = self._connection.execute(
                 "SELECT server_fingerprint, status FROM full_scans WHERE scan_id = ?",
@@ -428,7 +493,7 @@ class AssetStateStore:
             ).fetchone()
             if scan is None or scan["status"] != "running":
                 raise RuntimeError(f"Full scan {scan_id!r} is not running")
-            self._connection.execute(
+            self._connection.executemany(
                 """
                 INSERT INTO full_scan_assets(
                     scan_id, server_fingerprint, asset_id,
@@ -443,17 +508,21 @@ class AssetStateStore:
                     preview_fingerprint = excluded.preview_fingerprint,
                     metadata_json = excluded.metadata_json
                 """,
-                (
-                    scan_id,
-                    scan["server_fingerprint"],
-                    asset_id,
-                    fingerprints.membership.version,
-                    fingerprints.membership.digest,
-                    fingerprints.preview.version,
-                    fingerprints.preview.digest,
-                    metadata_json,
-                ),
+                [
+                    (
+                        scan_id,
+                        scan["server_fingerprint"],
+                        asset_id,
+                        fingerprints.membership.version,
+                        fingerprints.membership.digest,
+                        fingerprints.preview.version,
+                        fingerprints.preview.digest,
+                        metadata_json,
+                    )
+                    for asset_id, metadata_json, fingerprints in prepared_assets
+                ],
             )
+        return len(prepared_assets)
 
     def complete_full_scan(self, scan_id: str) -> FullScanResult:
         with self._transaction():
