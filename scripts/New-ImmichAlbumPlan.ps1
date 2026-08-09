@@ -88,9 +88,15 @@ if (-not $useAssetSnapshot) {
 $script:coreNames = [Collections.Generic.HashSet[string]]::new(
   [StringComparer]::OrdinalIgnoreCase
 )
+$script:coreNameByIdentity = [Collections.Generic.Dictionary[string, string]]::new(
+  [StringComparer]::OrdinalIgnoreCase
+)
 foreach ($name in @($groups.coreFamily)) {
   if (-not [string]::IsNullOrWhiteSpace([string]$name)) {
-    [void]$script:coreNames.Add(([string]$name).Trim())
+    $cleanName = ([string]$name).Trim()
+    if ($script:coreNames.Add($cleanName)) {
+      $script:coreNameByIdentity[$cleanName] = $cleanName
+    }
   }
 }
 
@@ -249,6 +255,57 @@ function Test-HasCorePerson {
   return $false
 }
 
+function Get-CoreFamilyPeople {
+  param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Assets)
+
+  $people = [Collections.Generic.Dictionary[string, string]]::new(
+    [StringComparer]::OrdinalIgnoreCase
+  )
+  foreach ($asset in $Assets) {
+    foreach ($person in @($asset.people)) {
+      $name = ([string]$person.name).Trim()
+      if (
+        -not [string]::IsNullOrWhiteSpace($name) -and
+        $script:coreNames.Contains($name) -and
+        -not $people.ContainsKey($name)
+      ) {
+        $people[$name] = [string]$script:coreNameByIdentity[$name]
+      }
+    }
+  }
+
+  return @($people.Values | Sort-Object)
+}
+
+function Get-MonthlyPlanIdentity {
+  param(
+    [Parameter(Mandatory = $true)][string]$Month,
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$CandidateAssets
+  )
+
+  $coreFamilyPeople = @(Get-CoreFamilyPeople -Assets $CandidateAssets)
+  if ($coreFamilyPeople.Count -ge 2) {
+    return [pscustomobject]@{
+      proposedAlbumName = "Family - $Month"
+      participantType = 'family'
+      coreFamilyPeople = $coreFamilyPeople
+    }
+  }
+  if ($coreFamilyPeople.Count -eq 1) {
+    return [pscustomobject]@{
+      proposedAlbumName = "$($coreFamilyPeople[0]) - $Month"
+      participantType = 'individual'
+      coreFamilyPeople = $coreFamilyPeople
+    }
+  }
+
+  return [pscustomobject]@{
+    proposedAlbumName = "Photos - $Month"
+    participantType = 'unknown'
+    coreFamilyPeople = @()
+  }
+}
+
 function Add-FamilySessionCandidates {
   param(
     [Parameter(Mandatory = $true)][object[]]$SessionAssets,
@@ -298,10 +355,10 @@ function Get-TripProposalName {
   }
 
   if ([string]::IsNullOrWhiteSpace($countries)) {
-    return "AI draft - $prefix - $($start.ToString('yyyy-MM-dd'))"
+    return "$prefix - $($start.ToString('yyyy-MM-dd'))"
   }
 
-  return "AI draft - $prefix - $($start.ToString('yyyy-MM-dd')) - $countries"
+  return "$prefix - $($start.ToString('yyyy-MM-dd')) - $countries"
 }
 
 function New-AlbumMembership {
@@ -515,6 +572,7 @@ foreach ($event in $events) {
   foreach ($candidateId in $candidateIds) {
     [void]$standaloneTripAssetIds.Add($candidateId)
   }
+  $coreFamilyPeople = @(Get-CoreFamilyPeople -Assets $candidateAssets)
 
   $plans.Add([pscustomobject]@{
     planId = "trip:$([string]$event.eventId)"
@@ -528,6 +586,7 @@ foreach ($event in $events) {
     windowEnd = $windowEndExclusive.ToString('o')
     candidateCount = $candidateIds.Count
     familyFaceAssetCount = @($candidateAssets | Where-Object { Test-HasCorePerson $_ }).Count
+    coreFamilyPeople = $coreFamilyPeople
     candidateAssetIds = $candidateIds
     albumMembership = New-AlbumMembership -Kind 'trip' -CandidateAssetIds $candidateIds
   })
@@ -626,13 +685,16 @@ foreach ($monthGroup in $monthGroups) {
       ForEach-Object { [string]$_.id } |
       Select-Object -Unique
   )
+  $monthlyIdentity = Get-MonthlyPlanIdentity `
+    -Month $month `
+    -CandidateAssets $candidateAssets
 
   $plans.Add([pscustomobject]@{
     planId = "month:$month"
     kind = 'monthly-family'
-    proposedAlbumName = "AI draft - Family - $month"
+    proposedAlbumName = [string]$monthlyIdentity.proposedAlbumName
     eventId = $null
-    participantType = 'family'
+    participantType = [string]$monthlyIdentity.participantType
     tripType = $null
     month = $month
     windowStart = "$month-01"
@@ -640,6 +702,7 @@ foreach ($monthGroup in $monthGroups) {
     candidateCount = $monthlyCandidateIds.Count
     carriedCandidateCount = $carriedCandidateCount
     familyFaceAssetCount = $familyFaceAssets.Count
+    coreFamilyPeople = @($monthlyIdentity.coreFamilyPeople)
     sourceMonths = @($sourceMonths | Sort-Object)
     sourceDayCount = $sourceDays.Count
     sourceDays = $sourceDays
@@ -670,6 +733,7 @@ $orderedPlans |
   Select-Object planId, kind, proposedAlbumName, eventId, participantType, tripType,
     month, windowStart, windowEnd, candidateCount, carriedCandidateCount,
     familyFaceAssetCount, sourceDayCount,
+    @{Name = 'coreFamilyPeople'; Expression = { @($_.coreFamilyPeople) -join ', ' }},
     @{Name = 'membershipPolicy'; Expression = { [string]$_.albumMembership.policy }},
     @{Name = 'albumAssetCount'; Expression = { [int]$_.albumMembership.count }},
     @{Name = 'sourceMonths'; Expression = { @($_.sourceMonths) -join ', ' }} |

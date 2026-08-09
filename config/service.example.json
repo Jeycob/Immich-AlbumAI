@@ -29,7 +29,9 @@
     "addBatchSize": 100,
     "removeBatchSize": 50,
     "maximumRemovalsPerRun": 200,
-    "maximumRemovalFraction": 0.25
+    "maximumRemovalFraction": 0.25,
+    "shareWithUserIds": [],
+    "sharedUserRole": "viewer"
   },
   "dataDirectory": "/data",
   "healthPort": 8090

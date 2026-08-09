@@ -24,7 +24,11 @@ from .identity import (
 )
 from .immich import ImmichClient
 from .pipeline import PipelineCancelledError, PlanningPipeline
-from .reconcile import AlbumReconciler, ReconcileResult
+from .reconcile import (
+    LEGACY_DRAFT_PREFIX,
+    AlbumReconciler,
+    ReconcileResult,
+)
 from .scanner import (
     LAST_FULL_SCAN_KEY,
     SCANNER_PENDING_PLANNING_KEY,
@@ -34,10 +38,11 @@ from .scheduler import DebounceWindow, parse_utc, utc_now
 from .state import AssetStateStore
 
 
-SERVICE_VERSION = "1.0.0"
+SERVICE_VERSION = "0.3.0"
 RECONCILE_WORK_KEY = "service.reconcile-work"
 SCHEDULER_STATE_KEY = "scheduler.debounce"
 LAST_RECONCILIATION_KEY = "service.last-reconciliation-at"
+LEGACY_NAME_MIGRATION_KEY = "service.legacy-draft-name-migration-v1"
 
 
 def _plan_payload(plan: LogicalPlanRecord) -> dict[str, Any]:
@@ -436,6 +441,49 @@ class AlbumAiService:
             ),
             planned_removals=later.planned_removals,
             detail=later.detail,
+            shared=additions.shared + later.shared,
+            planned_shares=(
+                additions.planned_shares + later.planned_shares
+            ),
+            renamed=additions.renamed + later.renamed,
+            planned_renames=(
+                additions.planned_renames + later.planned_renames
+            ),
+        )
+
+    @staticmethod
+    def _merge_auxiliary_results(
+        first: ReconcileResult,
+        second: ReconcileResult,
+    ) -> ReconcileResult:
+        """Combine independent name/sharing work without hiding failures."""
+
+        details = [detail for detail in (first.detail, second.detail) if detail]
+        if "blocked" in {first.status, second.status}:
+            status = "blocked"
+        elif "dry-run-update" in {first.status, second.status}:
+            status = "dry-run-update"
+        else:
+            status = "applied"
+        return ReconcileResult(
+            logical_id=first.logical_id,
+            status=status,
+            album_id=second.album_id or first.album_id,
+            added=first.added + second.added,
+            removed=first.removed + second.removed,
+            planned_additions=(
+                first.planned_additions + second.planned_additions
+            ),
+            planned_removals=(
+                first.planned_removals + second.planned_removals
+            ),
+            detail="; ".join(details) or None,
+            shared=first.shared + second.shared,
+            planned_shares=(first.planned_shares + second.planned_shares),
+            renamed=first.renamed + second.renamed,
+            planned_renames=(
+                first.planned_renames + second.planned_renames
+            ),
         )
 
     @staticmethod
@@ -450,6 +498,10 @@ class AlbumAiService:
             plannedRemovals=result.planned_removals,
             added=result.added,
             removed=result.removed,
+            plannedShares=result.planned_shares,
+            shared=result.shared,
+            plannedRenames=result.planned_renames,
+            renamed=result.renamed,
             detail=result.detail,
         )
 
@@ -471,6 +523,10 @@ class AlbumAiService:
             planned_additions=additions.planned_additions,
             planned_removals=planned_removals,
             detail=detail,
+            shared=additions.shared,
+            planned_shares=additions.planned_shares,
+            renamed=additions.renamed,
+            planned_renames=additions.planned_renames,
         )
 
     def _reconcile_cycle(
@@ -502,12 +558,113 @@ class AlbumAiService:
             self._log_reconcile_result("destination-add", result)
 
         mode = self.config.reconcile.mode
+        current_ids = {plan.logical_id for plan in current}
+        # A mapping can be bound before a first reconciliation completes. If
+        # that plan later disappears, it exists only in logical-plan history,
+        # not the promoted baseline. Include both durable histories so every
+        # mapped AlbumAI album can converge to newly configured recipients.
+        historical_by_id = {
+            plan.logical_id: plan
+            for plan in self.controller_state.list_logical_plans(
+                server, active_only=False
+            )
+            if plan.logical_id not in current_ids
+        }
+        historical_by_id.update(
+            {
+                plan.logical_id: plan
+                for plan in self.controller_state.list_reconciled_plans(
+                    server, active_only=False
+                )
+                if plan.logical_id not in current_ids
+            }
+        )
+        historical_plans = [
+            historical_by_id[logical_id]
+            for logical_id in sorted(historical_by_id)
+            if self.controller_state.get_managed_album(server, logical_id)
+            is not None
+        ]
+        historical_results: dict[str, ReconcileResult] = {}
+
+        # Recipient configuration is converged independently of planner
+        # output. Retired/inactive managed albums remain shareable, and this
+        # pass is deliberately not gated by the one-time name migration.
+        if (
+            mode != "disabled"
+            and self.config.reconcile.share_with_user_ids
+        ):
+            for historical in historical_plans:
+                result = reconciler.reconcile_existing_sharing(historical)
+                if result.planned_shares or result.status == "blocked":
+                    historical_results[historical.logical_id] = result
+                    self._log_reconcile_result(
+                        "historical-sharing", result
+                    )
+
+        legacy_rename_results: dict[str, ReconcileResult] = {}
+        migration_complete = (
+            self.controller_state.get_value(
+                server, LEGACY_NAME_MIGRATION_KEY
+            )
+            == "complete"
+        )
+        if (
+            not migration_complete
+            and mode != "disabled"
+        ):
+            for historical in historical_plans:
+                # Old persisted plans retain their original draft name. The
+                # reconciler validates the exact marker and owner before it
+                # strips that prefix from the corresponding remote album.
+                if not historical.name.startswith(LEGACY_DRAFT_PREFIX):
+                    continue
+                result = reconciler.reconcile_legacy_name(historical)
+                if result.planned_renames or result.status == "blocked":
+                    legacy_rename_results[historical.logical_id] = result
+                    existing = historical_results.get(
+                        historical.logical_id
+                    )
+                    historical_results[historical.logical_id] = (
+                        result
+                        if existing is None
+                        else self._merge_auxiliary_results(existing, result)
+                    )
+                    self._log_reconcile_result(
+                        "legacy-name-migration", result
+                    )
+
+            current_renames_complete = all(
+                result.status != "blocked"
+                and result.planned_renames == result.renamed
+                for result in results_by_id.values()
+            )
+            historical_renames_complete = all(
+                result.status != "blocked"
+                and result.planned_renames == result.renamed
+                for result in legacy_rename_results.values()
+            )
+            if (
+                mode != "dry-run"
+                and current_renames_complete
+                and historical_renames_complete
+            ):
+                self.controller_state.set_value(
+                    server, LEGACY_NAME_MIGRATION_KEY, "complete"
+                )
+
         if mode in {"disabled", "add-only"}:
-            return [results_by_id[logical_id] for logical_id in result_order]
+            return [
+                *[results_by_id[logical_id] for logical_id in result_order],
+                *historical_results.values(),
+            ]
         if mode == "dry-run":
             # Dry-run reports current-album diffs without claiming remote
             # verification or performing retirement mutations.
-            return [results_by_id[logical_id] for logical_id in result_order]
+            return [
+                *[results_by_id[logical_id] for logical_id in result_order],
+                *historical_results.values(),
+            ]
 
         intended_target_assets: set[str] = set()
         for plan in current:
@@ -539,7 +696,6 @@ class AlbumAiService:
                 results_by_id[plan.logical_id] = blocked
                 self._log_reconcile_result("destination-verify", blocked)
 
-        current_ids = {plan.logical_id for plan in current}
         source_records = list(current)
         baseline_membership = {
             plan.logical_id: set(plan.membership) for plan in previous_active
@@ -569,14 +725,17 @@ class AlbumAiService:
                 )
             )
             result_order.append(previous.logical_id)
-            results_by_id[previous.logical_id] = ReconcileResult(
+            results_by_id[previous.logical_id] = historical_results.pop(
                 previous.logical_id,
-                "applied",
-                None,
-                0,
-                0,
-                0,
-                0,
+                ReconcileResult(
+                    previous.logical_id,
+                    "applied",
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
             )
 
         # Phase 2 starts with a complete read-only preflight. The absolute cap
@@ -669,7 +828,10 @@ class AlbumAiService:
                 )
                 results_by_id[plan.logical_id] = stopped
                 self._log_reconcile_result("global-removal-preflight", stopped)
-            return [results_by_id[logical_id] for logical_id in result_order]
+            return [
+                *[results_by_id[logical_id] for logical_id in result_order],
+                *historical_results.values(),
+            ]
 
         remaining_budget = global_limit
         removal_phase_failed = False
@@ -754,7 +916,10 @@ class AlbumAiService:
             if removal.status == "blocked":
                 removal_phase_failed = True
 
-        return [results_by_id[logical_id] for logical_id in result_order]
+        return [
+            *[results_by_id[logical_id] for logical_id in result_order],
+            *historical_results.values(),
+        ]
 
     def _promote_reconciled_baseline(
         self,

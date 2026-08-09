@@ -42,7 +42,7 @@ The planner currently emits bare plans in `album-plan.json`, and each bare plan 
       "planId": "trip:trip-001-20300115",
       "candidateRevision": "sha256:...",
       "kind": "trip",
-      "proposedAlbumName": "AI draft - Family trip - 2030-01-15 - Example Country",
+      "proposedAlbumName": "Family trip - 2030-01-15 - Example Country",
       "eventId": "trip-001-20300115",
       "month": null,
       "windowStart": "2030-01-15T02:00:00Z",
@@ -193,7 +193,7 @@ The quality component writes a new artifact and never overwrites the candidate m
       "sourceCandidateRevision": "sha256:...",
       "recommendationStatus": "ready",
       "album": {
-        "name": "AI draft - Family trip - 2030-01-15 - Example Country",
+        "name": "Family trip - 2030-01-15 - Example Country",
         "description": "Complete planner membership; quality recommendations are advisory only."
       },
       "albumMembership": {

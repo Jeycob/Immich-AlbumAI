@@ -63,6 +63,8 @@ SECTION_KEYS: dict[str, set[str]] = {
         "remove_batch_size",
         "maximum_removals_per_run",
         "maximum_removal_fraction",
+        "share_with_user_ids",
+        "shared_user_role",
     },
     "planning": {"include_current_month", "run_retention_count"},
     "home": {"countries", "radius_km", "city_exceptions"},
@@ -181,6 +183,35 @@ def _string_list(
         result.append(cleaned)
     if not allow_empty and not result:
         raise AddonConfigurationError(f"{label} must contain at least one value")
+    return result
+
+
+def _canonical_uuid_list(value: Any, label: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise AddonConfigurationError(f"{label} must be a list")
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise AddonConfigurationError(
+                f"{label}[{index}] must be a canonical UUID"
+            )
+        try:
+            canonical = str(uuid.UUID(item))
+        except (ValueError, AttributeError) as exc:
+            raise AddonConfigurationError(
+                f"{label}[{index}] must be a canonical UUID"
+            ) from exc
+        if item != canonical:
+            raise AddonConfigurationError(
+                f"{label}[{index}] must be a canonical UUID"
+            )
+        if canonical in seen:
+            raise AddonConfigurationError(f"{label} cannot contain duplicate UUIDs")
+        seen.add(canonical)
+        result.append(canonical)
     return result
 
 
@@ -422,6 +453,19 @@ def prepare_config(
         minimum=0,
         maximum=1,
     )
+    share_with_user_ids = _canonical_uuid_list(
+        albums.get("share_with_user_ids"),
+        "albums.share_with_user_ids",
+    )
+    shared_user_role = _clean_text(
+        albums.get("shared_user_role"),
+        "albums.shared_user_role",
+        default="viewer",
+    )
+    if shared_user_role not in {"viewer", "editor"}:
+        raise AddonConfigurationError(
+            "albums.shared_user_role must be viewer or editor"
+        )
 
     include_current_month = _boolean(
         planning.get("include_current_month"),
@@ -570,6 +614,8 @@ def prepare_config(
             "removeBatchSize": remove_batch,
             "maximumRemovalsPerRun": maximum_removals,
             "maximumRemovalFraction": removal_fraction,
+            "shareWithUserIds": share_with_user_ids,
+            "sharedUserRole": shared_user_role,
         },
         "dataDirectory": data_directory.as_posix(),
         "healthPort": 8090,
@@ -589,6 +635,8 @@ def prepare_config(
         "niceLevel": nice_level,
         "ioniceIdle": ionice_idle,
         "planningWorkers": planning_workers,
+        "sharedUserCount": len(share_with_user_ids),
+        "sharedUserRole": shared_user_role,
     }
     return PreparedAddonConfig(
         service_config=service_config,

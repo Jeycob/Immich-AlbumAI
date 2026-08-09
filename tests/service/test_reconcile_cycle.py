@@ -75,6 +75,13 @@ class DestinationFirstCycleTests(unittest.TestCase):
             "id": album_id,
             "albumName": logical_id,
             "description": f"Managed by test\n{marker}",
+            "ownerId": self.client.current_user_id,
+            "albumUsers": [
+                {
+                    "role": "owner",
+                    "user": {"id": self.client.current_user_id},
+                }
+            ],
         }
         self.client.memberships[album_id] = set(members)
         self.state.bind_managed_album(

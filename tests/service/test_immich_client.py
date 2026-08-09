@@ -245,6 +245,128 @@ class ImmichClientTests(unittest.TestCase):
         )
         self.assertEqual(self.delays, [])
 
+    def test_album_creation_includes_users_only_when_configured(self) -> None:
+        responses = [
+            JsonResponse({"id": "album-with-users"}),
+            JsonResponse({"id": "album-without-users"}),
+        ]
+
+        with patch(
+            "albumai_service.immich.urllib.request.urlopen",
+            side_effect=responses,
+        ) as mocked_urlopen:
+            with_users = self.client.create_album(
+                "Family trip",
+                "managed marker",
+                (
+                    {"userId": user_id, "role": role, "ignored": "value"}
+                    for user_id, role in [
+                        ("user-1", "viewer"),
+                        ("user-2", "editor"),
+                    ]
+                ),
+            )
+            without_users = self.client.create_album(
+                "Private trip", "managed marker", []
+            )
+
+        self.assertEqual(with_users, {"id": "album-with-users"})
+        self.assertEqual(without_users, {"id": "album-without-users"})
+        self.assertEqual(
+            request_body(mocked_urlopen, 0),
+            {
+                "albumName": "Family trip",
+                "description": "managed marker",
+                "assetIds": [],
+                "albumUsers": [
+                    {"userId": "user-1", "role": "viewer"},
+                    {"userId": "user-2", "role": "editor"},
+                ],
+            },
+        )
+        self.assertEqual(
+            request_body(mocked_urlopen, 1),
+            {
+                "albumName": "Private trip",
+                "description": "managed marker",
+                "assetIds": [],
+            },
+        )
+
+    def test_update_album_name_is_idempotent_and_retry_safe(self) -> None:
+        responses = [
+            urllib.error.URLError("response lost"),
+            JsonResponse({"id": "album-1", "albumName": "New name"}),
+        ]
+
+        with patch(
+            "albumai_service.immich.urllib.request.urlopen",
+            side_effect=responses,
+        ) as mocked_urlopen:
+            response = self.client.update_album_name(
+                "album/unsafe", "New name"
+            )
+
+        self.assertEqual(
+            response, {"id": "album-1", "albumName": "New name"}
+        )
+        self.assertEqual(mocked_urlopen.call_count, 2)
+        self.assertEqual(len(self.delays), 1)
+        for index in range(2):
+            request = request_at(mocked_urlopen, index)
+            self.assertEqual(request.get_method(), "PATCH")
+            self.assertEqual(
+                request.full_url,
+                "https://photos.example/api/albums/album%2Funsafe",
+            )
+            self.assertEqual(
+                request_body(mocked_urlopen, index),
+                {"albumName": "New name"},
+            )
+
+    def test_add_album_users_is_idempotent_and_retry_safe(self) -> None:
+        responses = [
+            urllib.error.URLError("response lost"),
+            JsonResponse({"id": "album-1"}),
+        ]
+
+        with patch(
+            "albumai_service.immich.urllib.request.urlopen",
+            side_effect=responses,
+        ) as mocked_urlopen:
+            response = self.client.add_album_users(
+                "album/unsafe",
+                (
+                    {"userId": user_id, "role": role}
+                    for user_id, role in [
+                        ("user-1", "viewer"),
+                        ("user-2", "editor"),
+                    ]
+                ),
+            )
+            empty = self.client.add_album_users("album/unsafe", [])
+
+        self.assertEqual(response, {"id": "album-1"})
+        self.assertEqual(empty, [])
+        self.assertEqual(mocked_urlopen.call_count, 2)
+        self.assertEqual(len(self.delays), 1)
+        for index in range(2):
+            request = request_at(mocked_urlopen, index)
+            self.assertEqual(request.get_method(), "PUT")
+            self.assertEqual(
+                request.full_url,
+                "https://photos.example/api/albums/album%2Funsafe/users",
+            )
+            self.assertEqual(
+                request_body(mocked_urlopen, index),
+                {
+                    "albumUsers": [
+                        {"userId": "user-1", "role": "viewer"},
+                        {"userId": "user-2", "role": "editor"},
+                    ]
+                },
+            )
+
     def test_metadata_page_size_matches_v3_limit(self) -> None:
         with self.assertRaisesRegex(ValueError, "between 1 and 1000"):
             ImmichClient("https://photos.example/api", "key", page_size=1001)

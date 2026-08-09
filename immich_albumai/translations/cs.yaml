@@ -65,6 +65,12 @@ configuration:
       maximum_removal_fraction:
         name: Nejvyšší podíl odebrání
         description: Limit podílu odebrání z jednoho zdroje v rozsahu 0 až 1.
+      share_with_user_ids:
+        name: Sdílet s uživateli
+        description: UUID uživatelů Immich, kteří mají dostat každé spravované album. Odebrání ID neruší již existující přístup.
+      shared_user_role:
+        name: Role sdíleného uživatele
+        description: Role viewer umožní prohlížení; role editor také přidávání položek.
   planning:
     name: Výstup plánování
     description: Nastavení neúplného měsíce a uchovávání výsledků běhů.

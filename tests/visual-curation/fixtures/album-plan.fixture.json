@@ -2,7 +2,7 @@
   {
     "planId": "trip:fixture-roadtrip",
     "kind": "trip",
-    "proposedAlbumName": "AI draft - Road trip - fixture",
+    "proposedAlbumName": "Road trip - fixture",
     "eventId": "fixture-roadtrip",
     "participantType": "individual",
     "tripType": "roadtrip",
@@ -28,7 +28,7 @@
   {
     "planId": "month:2025-07",
     "kind": "monthly-family",
-    "proposedAlbumName": "AI draft - Family - 2025-07",
+    "proposedAlbumName": "Family - 2025-07",
     "eventId": null,
     "participantType": "family",
     "tripType": null,

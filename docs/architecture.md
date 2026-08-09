@@ -16,6 +16,7 @@ The system is designed to:
 - retain provenance for why each asset entered a membership plan;
 - keep logical album identity stable when sequential detector plan IDs change;
 - create or reconcile managed Immich albums under an explicit safety mode;
+- add configured recipients to those albums without automatically revoking access or changing roles;
 - preserve user-added album members and user-renamed albums;
 - score preview quality and group visual duplicates only for advisory recommendations;
 - fail closed on duplicate or malformed resolved identity, missing mappings, unsafe removal counts, and incomplete scans.
@@ -25,6 +26,7 @@ It is not designed to:
 - let quality analysis filter album membership;
 - edit, move, delete, upload, restore, or trash original media;
 - delete Immich albums;
+- scan recipient libraries or create separately owned private album copies for multiple Immich users from one API key;
 - use manual event overrides as the primary mechanism for album identity;
 - replace human review of faces, expressions, private content, or narrative value;
 - provide a commercial-use license for `pyiqa` or its model weights.
@@ -33,12 +35,12 @@ It is not designed to:
 
 | Component | Responsibility | Immich access | Persistent writes |
 | --- | --- | --- | --- |
-| `albumai-controller` | Schedule scans, debounce changes, invoke planning, maintain logical identities, and reconcile albums | Metadata/user/version/album reads; mode-dependent album create/add/remove | `/data/state.sqlite3`, current snapshot, immutable service runs |
+| `albumai-controller` | Schedule scans, debounce changes, invoke planning, maintain logical identities, and reconcile albums | Metadata/user/version/album reads; mode-dependent album create/add/remove and recipient addition | `/data/state.sqlite3`, current snapshot, immutable service runs |
 | `src/albumai_service/scanner.py` | Perform overlapping incremental scans and atomic full scans, filter to the current owner's active timeline, fingerprint assets, and publish a snapshot | Read-only API calls | SQLite asset rows and `/data/current/asset-snapshot.json` |
 | `scripts/Find-ImmichTrips.ps1` | Detect trip windows, classify participants, assess GPS evidence, and decide monthly suppression | Reads the shared snapshot in controller operation; can query metadata in manual operation | Trip reports and diagnostic CSV files |
 | `scripts/New-ImmichAlbumPlan.ps1` | Build complete trip and monthly-family membership sets | Reads the same shared snapshot in controller operation; can query metadata in manual operation | `album-plan.json` and a human-readable CSV |
 | `src/albumai_service/identity.py` | Resolve source plans to stable logical plan IDs with deterministic global matching and reject duplicate resolved IDs | None | Logical-plan records through controller state |
-| `src/albumai_service/reconcile.py` | Compute membership diffs and perform mode-limited album reconciliation | Owned-album reads; optional album create and membership add/remove | Managed mapping, tracked membership, reconciliation journal |
+| `src/albumai_service/reconcile.py` | Compute membership diffs and perform mode-limited album and add-only recipient reconciliation | Owned-album reads; optional album create, membership add/remove, and album-user addition | Managed mapping, tracked membership, reconciliation journal |
 | `src/quality-curator/curate.py` | Fetch previews, score, cluster, recommend, and report | Metadata and thumbnail reads only | Cached previews and immutable recommendation artifacts |
 
 ## Controller data flow
@@ -99,7 +101,15 @@ Logical plans are persisted per server fingerprint in SQLite.
 
 Each managed album receives a deterministic marker in its description and a persistent mapping from `(server fingerprint, logical ID)` to the returned Immich album ID. Resolution prefers the persisted ID and can recover an unmapped album only through a unique marker match.
 
-If a mapped album is missing, no longer contains its exact marker line, has a different owner when both owner IDs are available, or a marker matches more than one owned album, the controller blocks that plan rather than mutating an uncertain album or creating a duplicate. Album names are presentation, not identity. Existing albums are not renamed, so user renames survive later reconciliations.
+If a mapped album is missing, no longer contains its exact marker line, lacks provable ownership by the API-key user, or a marker matches more than one owned album, the controller blocks that plan rather than mutating an uncertain album or creating a duplicate. Album names are presentation, not identity. The controller performs only a narrow one-time migration when the current remote title exactly equals the persisted old generated `AI draft - ...` title. Any different title, including another title that starts with `AI draft - `, is treated as a user rename and survives later reconciliations.
+
+### Shared recipient reconciliation
+
+Immich API keys are user-scoped. The current API-key user owns every album that the controller creates, and the owner-scoped snapshot contains only that user's active timeline. `albums.share_with_user_ids` does not add another planning context; it grants configured Immich users access to the same managed album.
+
+Sharing converges in one direction only. On album creation, configured recipients are included with `albums.shared_user_role`. On an existing managed album, the controller reads the current album users and adds only missing configured UUIDs. A recipient already present is left unchanged, including their current role. A recipient removed from configuration is also left in Immich. Consequently the controller requires `albumUser.create` in write modes when sharing is configured, but it does not require or call `albumUser.delete` or `albumUser.update`.
+
+This model deliberately avoids per-user album duplication, ownership impersonation, and cross-user library merging. A recipient with the `editor` role may contribute assets through Immich; the ordinary membership diff treats those as user-added assets and preserves them.
 
 ### Reconciliation modes
 
@@ -176,7 +186,7 @@ The health service exposes controller status at `http://127.0.0.1:8090/status` i
 
 ## Security, privacy, and licensing
 
-The controller receives its API key as a Docker secret; the quality wrapper passes its key over standard input. Grant only the API permissions required by the selected reconciliation mode. The controller image runs as a non-root user with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs, and a local-only health port in the example Compose file. Ephemeral tmpfs mounts provide `/tmp` and the non-root home directory required by the embedded PowerShell runtime; only `/data` persists.
+The controller receives its API key as a Docker secret; the quality wrapper passes its key over standard input. Grant only the API permissions required by the selected reconciliation mode. Configured shared recipients add only the `albumUser.create` requirement in write modes; recipient deletion and role-update permissions are unnecessary. The controller image runs as a non-root user with a read-only root filesystem, dropped capabilities, `no-new-privileges`, bounded CPU/memory/PIDs, and a local-only health port in the example Compose file. Ephemeral tmpfs mounts provide `/tmp` and the non-root home directory required by the embedded PowerShell runtime; only `/data` persists.
 
 The data volume and quality workspace can contain private thumbnails, filenames, timestamps, GPS/person metadata, membership, and travel patterns. Protect them with restrictive permissions, encrypted storage, intentional backup/retention, and source-control exclusions.
 

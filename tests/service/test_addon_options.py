@@ -26,6 +26,8 @@ from albumai_service.addon_options import (  # noqa: E402
 
 
 EVENT_DEFAULTS_PATH = REPOSITORY_ROOT / "config" / "event-engine.example.json"
+SHARED_USER_ID = "a1111111-b111-4111-8111-111111111111"
+SECOND_SHARED_USER_ID = "c2222222-d222-4222-8222-222222222222"
 
 
 def valid_options() -> dict[str, object]:
@@ -53,6 +55,8 @@ def valid_options() -> dict[str, object]:
             "remove_batch_size": 50,
             "maximum_removals_per_run": 200,
             "maximum_removal_fraction": 0.25,
+            "share_with_user_ids": [SHARED_USER_ID, SECOND_SHARED_USER_ID],
+            "shared_user_role": "editor",
         },
         "planning": {
             "include_current_month": False,
@@ -139,6 +143,31 @@ class AddonOptionsTests(unittest.TestCase):
         self.assertTrue(prepared.ionice_idle)
         self.assertEqual(prepared.service_config["planning"]["workerCount"], 2)
         self.assertEqual(prepared.summary["planningWorkers"], 2)
+        self.assertEqual(
+            prepared.service_config["albums"]["shareWithUserIds"],
+            [SHARED_USER_ID, SECOND_SHARED_USER_ID],
+        )
+        self.assertEqual(
+            prepared.service_config["albums"]["sharedUserRole"], "editor"
+        )
+        self.assertEqual(prepared.summary["sharedUserCount"], 2)
+        self.assertEqual(prepared.summary["sharedUserRole"], "editor")
+
+    def test_missing_album_sharing_options_preserve_legacy_defaults(self) -> None:
+        options = valid_options()
+        del options["albums"]["share_with_user_ids"]  # type: ignore[index]
+        del options["albums"]["shared_user_role"]  # type: ignore[index]
+
+        prepared = self.prepare(options)
+
+        self.assertEqual(
+            prepared.service_config["albums"]["shareWithUserIds"], []
+        )
+        self.assertEqual(
+            prepared.service_config["albums"]["sharedUserRole"], "viewer"
+        )
+        self.assertEqual(prepared.summary["sharedUserCount"], 0)
+        self.assertEqual(prepared.summary["sharedUserRole"], "viewer")
 
     def test_secret_is_not_embedded_in_generated_json_or_summary(self) -> None:
         prepared = self.prepare()
@@ -267,6 +296,35 @@ class AddonOptionsTests(unittest.TestCase):
                 options["runtime"]["planning_workers"] = value  # type: ignore[index]
                 with self.assertRaisesRegex(
                     AddonConfigurationError, "planning_workers"
+                ):
+                    self.prepare(options)
+
+    def test_rejects_invalid_shared_user_ids_and_roles(self) -> None:
+        cases = [
+            ("not-list", SHARED_USER_ID, "share_with_user_ids"),
+            ("not-string", [123], "canonical UUID"),
+            ("invalid", ["not-a-uuid"], "canonical UUID"),
+            ("uppercase", [SHARED_USER_ID.upper()], "canonical UUID"),
+            ("whitespace", [f" {SHARED_USER_ID}"], "canonical UUID"),
+            (
+                "duplicate",
+                [SHARED_USER_ID, SHARED_USER_ID],
+                "duplicate UUIDs",
+            ),
+        ]
+        for name, value, message in cases:
+            with self.subTest(name=name):
+                options = valid_options()
+                options["albums"]["share_with_user_ids"] = value  # type: ignore[index]
+                with self.assertRaisesRegex(AddonConfigurationError, message):
+                    self.prepare(options)
+
+        for role in ("owner", "Viewer", True):
+            with self.subTest(role=role):
+                options = valid_options()
+                options["albums"]["shared_user_role"] = role  # type: ignore[index]
+                with self.assertRaisesRegex(
+                    AddonConfigurationError, "shared_user_role"
                 ):
                     self.prepare(options)
 

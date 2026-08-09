@@ -10,14 +10,14 @@ The controller has four explicit reconciliation modes:
 | --- | --- |
 | `disabled` | None. |
 | `dry-run` | None; status and logs contain planned counts only. |
-| `add-only` | May create marked albums and add missing planned assets. |
-| `managed-sync` | May create albums, add planned assets, and remove only membership previously added and tracked by AlbumAI. |
+| `add-only` | May create marked albums, add missing planned assets, and add configured shared-album recipients. |
+| `managed-sync` | May create albums, add planned assets and configured recipients, and remove only membership previously added and tracked by AlbumAI. |
 
 The following guarantees apply in every mode:
 
 - AlbumAI never deletes an album, original asset, or file.
 - It never edits asset metadata, uploads or moves media, or trashes/restores assets.
-- It does not rename existing albums; user renames are preserved.
+- It preserves user-renamed albums. The only automatic rename is the one-time migration of a controller-managed album whose current remote title exactly equals its persisted old generated `AI draft - ...` title. A different title is preserved even when it starts with `AI draft - `.
 - Assets not recorded in AlbumAI's tracked-membership state are treated as user-added and are not removed.
 - A persisted mapping that points to a missing album, lacks its exact marker, has a different known owner, has a non-unique marker, or violates a removal limit blocks unsafe mutation rather than guessing. Trip splits and merges use deterministic globally maximum-weight one-to-one identity inheritance; duplicate resolved identities are rejected before any remote mutation.
 - Quality scores, duplicate clusters, bursts, preview failures, and recommendation quotas never determine membership or deletion.
@@ -30,11 +30,23 @@ Do not build an automatic original-file deletion workflow from AlbumAI quality o
 - Planning needs server version/current-user, metadata-search, and owned-album read access.
 - `add-only` additionally needs album creation and album-asset addition.
 - `managed-sync` additionally needs album-asset removal. It does not need album deletion or asset mutation permissions.
+- While legacy `AI draft - ` managed albums remain, write modes also need `album.update` for their one-time naming migration. New albums are created with their final name.
+- When `albums.share_with_user_ids` is configured, write modes additionally need `albumUser.create`. AlbumAI does not need `albumUser.delete` or `albumUser.update` because sharing is never revoked and existing roles are never changed.
 - The Compose deployment reads the key from the Docker secret `immich_api_key`; keep `private/immich-api-key.txt` out of source control and restrict its filesystem ACL.
 - The manual PowerShell scripts support an in-memory environment variable or a Windows DPAPI-protected key file. Environment variables can be inherited by child processes.
 - Never place a key in a command line, URL, image, log, screenshot, issue, or committed configuration.
 - Use HTTPS when the API crosses an untrusted network. Plain HTTP is appropriate only on a trusted private network.
 - Revoke and replace the key immediately if it is committed, logged, or otherwise disclosed. Removing a later commit does not erase Git history.
+
+## Shared-album access boundary
+
+The API key identifies the single Immich user whose library is scanned and planned. Albums created by AlbumAI remain owned by that user. Configured `albums.share_with_user_ids` recipients see the same shared album; AlbumAI does not impersonate them, scan their private libraries, or create separately owned private copies. The owner UUID must not also be configured as a recipient.
+
+Recipient reconciliation is add-only even in `managed-sync`. AlbumAI may add a missing configured recipient with the configured `viewer` or `editor` role, but it does not remove users when UUIDs disappear from configuration and does not overwrite roles already present in Immich. Revocation and role changes remain explicit actions in Immich. This avoids turning a configuration typo, stale UUID list, or failed rollback into an automatic access-removal event.
+
+Use `viewer` unless recipients need to contribute. An `editor` can add assets to the shared album; those assets are not recorded as AlbumAI-added membership and are therefore preserved by managed synchronization.
+
+Immich user UUIDs are stable access-control identifiers, not API secrets, but mappings between UUIDs, names, email addresses, albums, and household travel are sensitive. Do not publish the output of the UUID lookup command or include it in public diagnostics.
 
 ## Managed album identity and removal safety
 

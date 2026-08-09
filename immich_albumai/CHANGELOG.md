@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Add optional shared-album recipients through `albums.share_with_user_ids`.
+- Add a configurable `viewer` or `editor` role for newly shared recipients.
+- Keep sharing reconciliation add-only: existing roles and previously shared users are preserved.
+- Remove the `AI draft - ` prefix from newly planned album names.
+- Name a monthly album `Family` only when at least two distinct configured core-family people are present; use the person's name when exactly one is present.
+- Safely rename controller-managed albums that still use the old draft prefix while preserving names customized by the user.
+
 ## 0.2.0
 
 - Add planning phase heartbeat logs with elapsed time so long-running work remains visible.

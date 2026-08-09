@@ -22,6 +22,10 @@ Use the least-privileged API key suitable for the mode:
 - `add-only`: the read permissions plus album creation and asset addition;
 - `managed-sync`: the preceding permissions plus removal of assets from albums.
 
+If `albums.share_with_user_ids` is not empty, write-enabled modes also require `albumUser.create`. AlbumAI does not revoke sharing or change recipient roles, so `albumUser.delete` and `albumUser.update` are not required.
+
+While controller-managed albums with the old `AI draft - ` prefix remain, write-enabled modes also require `album.update` for their one-time rename. AlbumAI preserves every other manually customized name.
+
 Album deletion and original-asset mutation permissions are not required. The Immich URL must include `/api`, for example `http://192.168.1.20:2283/api`. Do not use `localhost` unless Immich actually runs inside this same app container.
 
 ## Installation
@@ -67,6 +71,8 @@ The defaults poll every 30 minutes, delay each API page by 500 ms, debounce uplo
 - `remove_batch_size`: maximum asset IDs in one removal request.
 - `maximum_removals_per_run`: absolute safety ceiling for one reconciliation cycle. Use `add-only` or `dry-run` when album-member removals must be disabled.
 - `maximum_removal_fraction`: per-source fractional removal ceiling from `0` to `1`.
+- `share_with_user_ids`: Immich user UUIDs that should receive every managed album. Empty by default.
+- `shared_user_role`: role assigned when AlbumAI first adds a configured recipient. Default: `viewer`; `editor` lets a recipient add photos.
 
 Modes:
 
@@ -76,6 +82,50 @@ Modes:
 - `managed-sync`: add missing planned assets and remove only safely tracked, controller-added memberships that no longer belong in the current plan.
 
 The controller never adopts an unmarked existing album solely because its name matches a plan.
+
+## Sharing managed albums
+
+One API key authenticates one Immich user. That user remains the owner, and AlbumAI plans only that owner's library. `albums.share_with_user_ids` makes the same managed albums visible to other Immich users; it does not create private copies owned by each recipient and does not scan or merge the recipients' libraries. Do not put the API-key owner's own UUID in the recipient list.
+
+Example:
+
+```yaml
+albums:
+  share_with_user_ids:
+    - 11111111-1111-4111-8111-111111111111
+    - 22222222-2222-4222-8222-222222222222
+  shared_user_role: viewer
+```
+
+The default `viewer` role is appropriate when recipients should only view the album. Choose `editor` when they should also add their own photos. Photos added by an editor are user-added membership and are preserved by AlbumAI.
+
+Recipient management is intentionally add-only:
+
+- AlbumAI adds a configured recipient if the managed album is not already shared with that user.
+- It preserves an existing recipient's role instead of replacing it with `shared_user_role`.
+- Removing a UUID from the configuration does not revoke that user's existing access.
+- AlbumAI never calls the Immich user-removal or role-update endpoints. Revoke access or change a role in Immich itself.
+
+To list active users and copy their UUIDs, run this from a trusted Windows PowerShell session. The key needs `user.read`, which is also used to identify the account whose library is being planned:
+
+```powershell
+$immichApiUrl = 'http://192.168.1.20:2283/api'
+$secureKey = Read-Host 'Immich API key' -AsSecureString
+$apiKey = [Net.NetworkCredential]::new('', $secureKey).Password
+$headers = @{ 'x-api-key' = $apiKey }
+$owner = Invoke-RestMethod -Method Get -Uri "$immichApiUrl/users/me" `
+  -Headers $headers
+
+Invoke-RestMethod -Method Get -Uri "$immichApiUrl/users" `
+  -Headers $headers |
+  Where-Object { $_.status -eq 'active' -and $_.id -ne $owner.id } |
+  Select-Object id, name, email, status |
+  Format-Table -AutoSize
+
+Remove-Variable apiKey, secureKey, headers, owner
+```
+
+Do not paste the API key directly into the command, save the output to a public file, or publish user UUIDs together with names and email addresses. When sharing is enabled in `add-only` or `managed-sync`, grant `albumUser.create`; neither `albumUser.delete` nor `albumUser.update` is needed.
 
 ### `planning`
 
@@ -97,6 +147,8 @@ At least one home country is required.
 - `friends`: optional friend person names retained for future grouping and diagnostics.
 
 Names must match the names shown in Immich's People view exactly. Empty groups are allowed. Do not add the same person to multiple groups.
+
+Monthly album names use the distinct configured `family.core` people present in their candidates: two or more produce `Family - YYYY-MM`, while exactly one produces `<Person> - YYYY-MM`. During the naming upgrade, AlbumAI renames only controller-managed albums whose current title still exactly matches the old generated `AI draft - ` title. A name customized manually in Immich is preserved.
 
 ### `trip_policy`
 
@@ -162,6 +214,8 @@ Confirm that `immich.api_url` includes `/api` and is reachable from the Home Ass
 ### The API returns `401` or `403`
 
 Create a new Immich API key for the correct user and grant only the permissions required for the selected mode. Save the configuration and restart the app.
+
+If album membership updates work but recipients are not added, verify that the key has `albumUser.create` and that every `albums.share_with_user_ids` entry is an active Immich user UUID. AlbumAI does not need `albumUser.delete` or `albumUser.update`.
 
 ### No family albums are planned
 

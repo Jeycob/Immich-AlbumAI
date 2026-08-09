@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,8 @@ class ReconcileConfig:
     remove_batch_size: int
     maximum_removals_per_run: int
     maximum_removal_fraction: float
+    share_with_user_ids: tuple[str, ...] = ()
+    shared_user_role: str = "viewer"
 
 
 @dataclass(frozen=True)
@@ -102,6 +105,32 @@ def _boolean(section: dict[str, Any], name: str, default: bool) -> bool:
     if not isinstance(value, bool):
         raise ConfigurationError(f"planning.{name} must be true or false")
     return value
+
+
+def _canonical_uuid_list(value: Any, name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ConfigurationError(f"{name} must be a list")
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ConfigurationError(f"{name}[{index}] must be a canonical UUID")
+        try:
+            canonical = str(uuid.UUID(item))
+        except (ValueError, AttributeError) as exc:
+            raise ConfigurationError(
+                f"{name}[{index}] must be a canonical UUID"
+            ) from exc
+        if item != canonical:
+            raise ConfigurationError(f"{name}[{index}] must be a canonical UUID")
+        if canonical in seen:
+            raise ConfigurationError(f"{name} cannot contain duplicate UUIDs")
+        seen.add(canonical)
+        result.append(canonical)
+    return tuple(result)
 
 
 def _duration_seconds(section: dict[str, Any], name: str, default_minutes: int) -> int:
@@ -233,6 +262,8 @@ def load_config(path: Path) -> ServiceConfig:
             "removeBatchSize",
             "maximumRemovalsPerRun",
             "maximumRemovalFraction",
+            "shareWithUserIds",
+            "sharedUserRole",
         },
         "albums",
     )
@@ -247,6 +278,16 @@ def load_config(path: Path) -> ServiceConfig:
     )
     if not 0 <= removal_fraction <= 1:
         raise ConfigurationError("albums.maximumRemovalFraction must be from 0 to 1")
+    share_with_user_ids = _canonical_uuid_list(
+        reconcile_raw.get("shareWithUserIds"),
+        "albums.shareWithUserIds",
+    )
+    shared_user_role_value = reconcile_raw.get("sharedUserRole", "viewer")
+    if not isinstance(shared_user_role_value, str) or shared_user_role_value not in {
+        "viewer",
+        "editor",
+    }:
+        raise ConfigurationError("albums.sharedUserRole must be viewer or editor")
     marker_prefix_value = reconcile_raw.get(
         "markerPrefix", "Immich-AlbumAI managed:v1"
     )
@@ -345,6 +386,8 @@ def load_config(path: Path) -> ServiceConfig:
                 "albums.maximumRemovalsPerRun",
             ),
             maximum_removal_fraction=removal_fraction,
+            share_with_user_ids=share_with_user_ids,
+            shared_user_role=shared_user_role_value,
         ),
         data_directory=data_directory,
         event_config_path=Path(

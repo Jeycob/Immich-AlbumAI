@@ -1,5 +1,5 @@
 name: Immich AlbumAI
-version: "0.2.0"
+version: "0.3.0"
 slug: immich_albumai
 description: Low-impact background planning and safe reconciliation of Immich trip and family albums
 url: https://github.com/Jeycob/Immich-AlbumAI
@@ -38,6 +38,8 @@ options:
     remove_batch_size: 50
     maximum_removals_per_run: 200
     maximum_removal_fraction: 0.25
+    share_with_user_ids: []
+    shared_user_role: viewer
   planning:
     include_current_month: false
     run_retention_count: 30
@@ -85,6 +87,9 @@ schema:
     remove_batch_size: "int(1,1000)"
     maximum_removals_per_run: "int(1,10000)"
     maximum_removal_fraction: "float(0,1)"
+    share_with_user_ids:
+      - "match(^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$)"
+    shared_user_role: "list(viewer|editor)"
   planning:
     include_current_month: bool
     run_retention_count: "int(2,365)"

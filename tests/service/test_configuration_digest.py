@@ -63,6 +63,14 @@ class ConfigurationDigestTests(unittest.TestCase):
 
             self.assertNotEqual(before, after)
 
+            planner = scripts / "New-ImmichAlbumPlan.ps1"
+            planner.write_text(
+                "Write-Output updated-planner\n", encoding="utf-8"
+            )
+            after_planner_change = _configuration_digest(config, root)
+
+            self.assertNotEqual(after, after_planner_change)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

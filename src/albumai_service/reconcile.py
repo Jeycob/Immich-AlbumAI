@@ -13,6 +13,9 @@ from .controller_state import (
 from .immich import ImmichApiError, ImmichClient
 
 
+LEGACY_DRAFT_PREFIX = "AI draft - "
+
+
 @dataclass(frozen=True)
 class MembershipDiff:
     to_add: frozenset[str]
@@ -30,6 +33,10 @@ class ReconcileResult:
     planned_additions: int
     planned_removals: int
     detail: str | None = None
+    shared: int = 0
+    planned_shares: int = 0
+    renamed: int = 0
+    planned_renames: int = 0
 
 
 @dataclass(frozen=True)
@@ -76,7 +83,289 @@ class AlbumReconciler:
         self.config = config
         self._owner_loaded = False
         self._expected_owner_id: str | None = None
+        self._persisted_plan_names: dict[str, str] | None = None
         self._pre_add_tracked_remote_counts: dict[str, int] = {}
+
+    def _persisted_plan_name(self, logical_id: str) -> str | None:
+        if self._persisted_plan_names is None:
+            self._persisted_plan_names = {
+                plan.logical_id: plan.name
+                for plan in self.state.list_reconciled_plans(
+                    self.server, active_only=False
+                )
+            }
+        return self._persisted_plan_names.get(logical_id)
+
+    def _configured_album_users(self) -> tuple[dict[str, str], ...]:
+        user_ids = tuple(getattr(self.config, "share_with_user_ids", ()))
+        if not user_ids:
+            return ()
+        owner_id = self._load_expected_owner_id()
+        if not owner_id:
+            raise RuntimeError(
+                "Cannot validate shared-album recipients because the current "
+                "Immich user ID is unavailable"
+            )
+        if owner_id in user_ids:
+            raise RuntimeError(
+                "albums.shareWithUserIds must not contain the API-key owner"
+            )
+        role = str(getattr(self.config, "shared_user_role", "viewer"))
+        return tuple({"userId": user_id, "role": role} for user_id in user_ids)
+
+    @staticmethod
+    def _album_user_roles(album: dict) -> dict[str, str]:
+        roles: dict[str, str] = {}
+        raw_users = album.get("albumUsers")
+        if not isinstance(raw_users, list):
+            return roles
+        for entry in raw_users:
+            if not isinstance(entry, dict):
+                continue
+            user = entry.get("user")
+            user_id = (
+                user.get("id")
+                if isinstance(user, dict)
+                else entry.get("userId")
+            )
+            if not user_id:
+                continue
+            roles[str(user_id)] = str(entry.get("role") or "")
+        return roles
+
+    def _ensure_album_sharing(
+        self,
+        album_id: str | None,
+        *,
+        was_created: bool,
+    ) -> tuple[int, int, str | None]:
+        """Add configured recipients without revoking users or changing roles."""
+
+        configured = self._configured_album_users()
+        if not configured:
+            return 0, 0, None
+        if album_id is None:
+            return len(configured), 0, None
+
+        album = self.client.get_album(album_id)
+        current_roles = self._album_user_roles(album)
+        missing = tuple(
+            target for target in configured if target["userId"] not in current_roles
+        )
+        planned = len(configured) if was_created else len(missing)
+
+        def confirmed_count(roles: dict[str, str]) -> int:
+            targets = configured if was_created else missing
+            return sum(target["userId"] in roles for target in targets)
+
+        if self.config.mode == "dry-run":
+            return planned, 0, None
+
+        for target in missing:
+            try:
+                self.client.add_album_users(album_id, (target,))
+            except Exception as exc:
+                try:
+                    verified_after_error = self._album_user_roles(
+                        self.client.get_album(album_id)
+                    )
+                    confirmed = confirmed_count(verified_after_error)
+                except Exception:
+                    confirmed = confirmed_count(current_roles)
+                return (
+                    planned,
+                    confirmed,
+                    "Failed to share the managed album with configured Immich "
+                    f"user {target['userId']}; the remote state was re-read "
+                    f"after the API error: {exc}",
+                )
+
+        verified = self._album_user_roles(self.client.get_album(album_id))
+        absent = [
+            target["userId"]
+            for target in configured
+            if target["userId"] not in verified
+        ]
+        if absent:
+            return (
+                planned,
+                confirmed_count(verified),
+                f"Only {len(configured) - len(absent)} of "
+                f"{len(configured)} shared-album recipients were confirmed",
+            )
+        return planned, confirmed_count(verified), None
+
+    def _ensure_legacy_album_name(
+        self,
+        album_id: str | None,
+        desired_name: str,
+        *,
+        expected_legacy_name: str | None,
+        was_created: bool,
+    ) -> tuple[int, int, str | None]:
+        """Migrate only AlbumAI's old draft prefix; preserve other renames."""
+
+        if album_id is None or was_created:
+            return 0, 0, None
+        album = self.client.get_album(album_id)
+        current_name = str(album.get("albumName") or "")
+        if (
+            current_name == desired_name
+            or expected_legacy_name is None
+            or not expected_legacy_name.startswith(LEGACY_DRAFT_PREFIX)
+            or current_name != expected_legacy_name
+        ):
+            return 0, 0, None
+        if self.config.mode == "dry-run":
+            return 1, 0, None
+
+        try:
+            self.client.update_album_name(album_id, desired_name)
+        except Exception as exc:
+            try:
+                verified_after_error = self.client.get_album(album_id)
+                confirmed = int(
+                    str(verified_after_error.get("albumName") or "")
+                    == desired_name
+                )
+            except Exception:
+                confirmed = 0
+            return (
+                1,
+                confirmed,
+                "Failed to rename the legacy managed album; the remote state "
+                f"was re-read after the API error: {exc}",
+            )
+
+        try:
+            verified = self.client.get_album(album_id)
+        except Exception as exc:
+            return 1, 0, f"Managed album rename verification failed: {exc}"
+        if str(verified.get("albumName") or "") != desired_name:
+            return 1, 0, "Managed album rename was not confirmed"
+        return 1, 1, None
+
+    def reconcile_legacy_name(self, plan: LogicalPlanRecord) -> ReconcileResult:
+        """Migrate an already managed historical album without touching assets."""
+
+        desired_name = (
+            plan.name[len(LEGACY_DRAFT_PREFIX) :]
+            if plan.name.startswith(LEGACY_DRAFT_PREFIX)
+            else plan.name
+        )
+        album_id: str | None = None
+        planned = 0
+        renamed = 0
+        try:
+            mapped = self.state.get_managed_album(self.server, plan.logical_id)
+            if mapped is None or self.config.mode == "disabled":
+                return ReconcileResult(
+                    plan.logical_id, "applied", None, 0, 0, 0, 0
+                )
+            album_id, _marker, would_create = self._resolve_album(plan)
+            if would_create:
+                raise RuntimeError(
+                    "Historical managed album unexpectedly resolved as new"
+                )
+            planned, renamed, error = self._ensure_legacy_album_name(
+                album_id,
+                desired_name,
+                expected_legacy_name=plan.name,
+                was_created=False,
+            )
+            if error is not None:
+                raise RuntimeError(error)
+            return ReconcileResult(
+                logical_id=plan.logical_id,
+                status="dry-run-update" if self.config.mode == "dry-run" else "applied",
+                album_id=album_id,
+                added=0,
+                removed=0,
+                planned_additions=0,
+                planned_removals=0,
+                renamed=renamed,
+                planned_renames=planned,
+            )
+        except Exception as exc:
+            return ReconcileResult(
+                logical_id=plan.logical_id,
+                status="blocked",
+                album_id=album_id,
+                added=0,
+                removed=0,
+                planned_additions=0,
+                planned_removals=0,
+                detail=str(exc),
+                renamed=renamed,
+                planned_renames=planned,
+            )
+
+    def reconcile_existing_sharing(
+        self, plan: LogicalPlanRecord
+    ) -> ReconcileResult:
+        """Converge sharing for an existing managed album only.
+
+        Historical plans must never recreate an album or touch its name or
+        membership.  The persisted mapping, exact marker, and owner are still
+        validated by ``_resolve_album`` before any recipient is added.
+        """
+
+        if self.config.mode == "disabled":
+            return ReconcileResult(
+                plan.logical_id, "disabled", None, 0, 0, 0, 0
+            )
+
+        album_id: str | None = None
+        planned_shares = 0
+        shared = 0
+        try:
+            mapped = self.state.get_managed_album(
+                self.server, plan.logical_id
+            )
+            if mapped is None:
+                raise RuntimeError(
+                    "Historical plan has no persisted managed-album mapping; "
+                    "refusing to discover or create an album while reconciling sharing"
+                )
+            album_id, _marker, would_create = self._resolve_album(plan)
+            if would_create or album_id is None:
+                raise RuntimeError(
+                    "Historical managed album unexpectedly resolved as new"
+                )
+            planned_shares, shared, error = self._ensure_album_sharing(
+                album_id,
+                was_created=False,
+            )
+            if error is not None:
+                raise RuntimeError(error)
+            return ReconcileResult(
+                logical_id=plan.logical_id,
+                status=(
+                    "dry-run-update"
+                    if self.config.mode == "dry-run"
+                    else "applied"
+                ),
+                album_id=album_id,
+                added=0,
+                removed=0,
+                planned_additions=0,
+                planned_removals=0,
+                shared=shared,
+                planned_shares=planned_shares,
+            )
+        except Exception as exc:
+            return ReconcileResult(
+                logical_id=plan.logical_id,
+                status="blocked",
+                album_id=album_id,
+                added=0,
+                removed=0,
+                planned_additions=0,
+                planned_removals=0,
+                detail=str(exc),
+                shared=shared,
+                planned_shares=planned_shares,
+            )
 
     def _marker(self, logical_id: str) -> str:
         return f"[{self.config.marker_prefix}; logicalId={logical_id}]"
@@ -100,6 +389,18 @@ class AlbumReconciler:
         owner = album.get("owner")
         if isinstance(owner, dict) and owner.get("id"):
             return str(owner["id"])
+        album_users = album.get("albumUsers")
+        if isinstance(album_users, list):
+            for entry in album_users:
+                if not isinstance(entry, dict) or entry.get("role") != "owner":
+                    continue
+                user = entry.get("user")
+                if isinstance(user, dict) and user.get("id"):
+                    return str(user["id"])
+            if album_users and isinstance(album_users[0], dict):
+                first_user = album_users[0].get("user")
+                if isinstance(first_user, dict) and first_user.get("id"):
+                    return str(first_user["id"])
         return None
 
     def _load_expected_owner_id(self) -> str | None:
@@ -132,10 +433,10 @@ class AlbumReconciler:
             )
         expected_owner = self._load_expected_owner_id()
         actual_owner = self._album_owner_id(album)
-        if expected_owner and actual_owner and expected_owner != actual_owner:
+        if expected_owner and actual_owner != expected_owner:
             raise RuntimeError(
-                "Mapped album is not owned by the expected Immich user; "
-                "refusing to mutate it"
+                "Mapped album ownership could not be proven for the expected "
+                "Immich user; refusing to mutate it"
             )
 
     def _find_by_marker(self, marker: str) -> list[dict]:
@@ -183,7 +484,17 @@ class AlbumReconciler:
             return None, marker, True
 
         try:
-            created = self.client.create_album(plan.name, self._description(marker))
+            album_users = self._configured_album_users()
+            if album_users:
+                created = self.client.create_album(
+                    plan.name,
+                    self._description(marker),
+                    album_users=album_users,
+                )
+            else:
+                created = self.client.create_album(
+                    plan.name, self._description(marker)
+                )
             album_id = str(created.get("id") or "")
         except ImmichApiError as exc:
             if not exc.uncertain:
@@ -276,11 +587,31 @@ class AlbumReconciler:
 
         album_id: str | None = None
         planned_additions = 0
+        planned_shares = 0
+        planned_renames = 0
         added = 0
+        shared = 0
+        renamed = 0
         try:
             snapshot = self.inspect(plan)
             album_id = snapshot.album_id
             planned_additions = len(snapshot.diff.to_add)
+            planned_renames, renamed, rename_error = self._ensure_legacy_album_name(
+                album_id,
+                plan.name,
+                expected_legacy_name=self._persisted_plan_name(
+                    plan.logical_id
+                ),
+                was_created=snapshot.would_create,
+            )
+            if rename_error is not None:
+                raise RuntimeError(rename_error)
+            planned_shares, shared, sharing_error = self._ensure_album_sharing(
+                album_id,
+                was_created=snapshot.would_create,
+            )
+            if sharing_error is not None:
+                raise RuntimeError(sharing_error)
             self._pre_add_tracked_remote_counts[plan.logical_id] = len(
                 snapshot.tracked & snapshot.current
             )
@@ -297,6 +628,10 @@ class AlbumReconciler:
                     removed=0,
                     planned_additions=planned_additions,
                     planned_removals=len(snapshot.diff.to_remove),
+                    shared=0,
+                    planned_shares=planned_shares,
+                    renamed=0,
+                    planned_renames=planned_renames,
                 )
 
             if not album_id:
@@ -323,13 +658,17 @@ class AlbumReconciler:
                     )
 
             return ReconcileResult(
-                plan.logical_id,
-                "applied",
-                album_id,
-                added,
-                0,
-                planned_additions,
-                0,
+                logical_id=plan.logical_id,
+                status="applied",
+                album_id=album_id,
+                added=added,
+                removed=0,
+                planned_additions=planned_additions,
+                planned_removals=0,
+                shared=shared,
+                planned_shares=planned_shares,
+                renamed=renamed,
+                planned_renames=planned_renames,
             )
         except Exception as exc:
             if album_id is None:
@@ -339,14 +678,18 @@ class AlbumReconciler:
                 if mapped is not None:
                     album_id = mapped.album_id
             return ReconcileResult(
-                plan.logical_id,
-                "blocked",
-                album_id,
-                added,
-                0,
-                planned_additions,
-                0,
-                str(exc),
+                logical_id=plan.logical_id,
+                status="blocked",
+                album_id=album_id,
+                added=added,
+                removed=0,
+                planned_additions=planned_additions,
+                planned_removals=0,
+                detail=str(exc),
+                shared=shared,
+                planned_shares=planned_shares,
+                renamed=renamed,
+                planned_renames=planned_renames,
             )
 
     def removal_safety_detail(
@@ -504,14 +847,18 @@ class AlbumReconciler:
             snapshot = self.inspect(plan)
         except Exception as exc:
             return ReconcileResult(
-                plan.logical_id,
-                "blocked",
-                additions.album_id,
-                additions.added,
-                0,
-                additions.planned_additions,
-                0,
-                str(exc),
+                logical_id=plan.logical_id,
+                status="blocked",
+                album_id=additions.album_id,
+                added=additions.added,
+                removed=0,
+                planned_additions=additions.planned_additions,
+                planned_removals=0,
+                detail=str(exc),
+                shared=additions.shared,
+                planned_shares=additions.planned_shares,
+                renamed=additions.renamed,
+                planned_renames=additions.planned_renames,
             )
         removals = self.apply_removals(
             snapshot,
@@ -530,6 +877,10 @@ class AlbumReconciler:
             planned_additions=additions.planned_additions,
             planned_removals=removals.planned_removals,
             detail=removals.detail,
+            shared=additions.shared,
+            planned_shares=additions.planned_shares,
+            renamed=additions.renamed,
+            planned_renames=additions.planned_renames,
         )
 
     def _journal(

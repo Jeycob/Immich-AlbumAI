@@ -19,6 +19,9 @@ sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 from albumai_service.config import ConfigurationError, load_config  # noqa: E402
 
 
+SHARED_USER_ID = "a1111111-b111-4111-8111-111111111111"
+
+
 def valid_config() -> dict:
     return {
         "schemaVersion": "immich-albumai-service/v1",
@@ -41,7 +44,11 @@ def valid_config() -> dict:
             "runRetentionCount": 30,
             "workerCount": 2,
         },
-        "albums": {"maximumRemovalFraction": 0.25},
+        "albums": {
+            "maximumRemovalFraction": 0.25,
+            "shareWithUserIds": [SHARED_USER_ID],
+            "sharedUserRole": "editor",
+        },
         "healthPort": 8090,
     }
 
@@ -75,6 +82,19 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(config.scheduler.reconciliation_interval_seconds, 86400)
         self.assertEqual(config.planning_run_retention_count, 30)
         self.assertEqual(config.planning_worker_count, 2)
+        self.assertEqual(config.reconcile.share_with_user_ids, (SHARED_USER_ID,))
+        self.assertEqual(config.reconcile.shared_user_role, "editor")
+
+    def test_missing_album_sharing_options_preserve_legacy_defaults(self) -> None:
+        value = valid_config()
+        del value["albums"]["shareWithUserIds"]
+        del value["albums"]["sharedUserRole"]
+        self.write(value)
+
+        config = load_config(self.path)
+
+        self.assertEqual(config.reconcile.share_with_user_ids, ())
+        self.assertEqual(config.reconcile.shared_user_role, "viewer")
 
     def test_missing_worker_count_keeps_legacy_single_worker_default(self) -> None:
         value = valid_config()
@@ -143,6 +163,38 @@ class ConfigurationTests(unittest.TestCase):
             (
                 "marker-grammar-injection",
                 {"albums": {"markerPrefix": "managed; logicalId=other"}},
+            ),
+            (
+                "share-user-ids-not-list",
+                {"albums": {"shareWithUserIds": SHARED_USER_ID}},
+            ),
+            (
+                "share-user-id-not-string",
+                {"albums": {"shareWithUserIds": [123]}},
+            ),
+            (
+                "share-user-id-not-uuid",
+                {"albums": {"shareWithUserIds": ["not-a-uuid"]}},
+            ),
+            (
+                "share-user-id-not-canonical",
+                {"albums": {"shareWithUserIds": [SHARED_USER_ID.upper()]}},
+            ),
+            (
+                "share-user-id-duplicate",
+                {
+                    "albums": {
+                        "shareWithUserIds": [SHARED_USER_ID, SHARED_USER_ID]
+                    }
+                },
+            ),
+            (
+                "shared-user-role-invalid",
+                {"albums": {"sharedUserRole": "owner"}},
+            ),
+            (
+                "shared-user-role-not-string",
+                {"albums": {"sharedUserRole": True}},
             ),
         ]
         baseline = valid_config()

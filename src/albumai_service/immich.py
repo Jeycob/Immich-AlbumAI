@@ -237,14 +237,62 @@ class ImmichClient:
             if asset.get("id")
         }
 
-    def create_album(self, name: str, description: str) -> dict[str, Any]:
+    @staticmethod
+    def _album_users_payload(
+        album_users: Iterable[dict[str, str]] | None,
+    ) -> list[dict[str, str]]:
+        return [
+            {"userId": album_user["userId"], "role": album_user["role"]}
+            for album_user in album_users or ()
+        ]
+
+    def create_album(
+        self,
+        name: str,
+        description: str,
+        album_users: Iterable[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "albumName": name,
+            "description": description,
+            "assetIds": [],
+        }
+        users = self._album_users_payload(album_users)
+        if users:
+            body["albumUsers"] = users
         response = self._send(
             "POST",
             "/albums",
-            body={"albumName": name, "description": description, "assetIds": []},
+            body=body,
             retry_safe=False,
         )
         return dict(response or {})
+
+    def update_album_name(self, album_id: str, name: str) -> dict[str, Any]:
+        escaped = urllib.parse.quote(album_id, safe="")
+        response = self._send(
+            "PATCH",
+            f"/albums/{escaped}",
+            body={"albumName": name},
+            retry_safe=True,
+        )
+        return dict(response or {})
+
+    def add_album_users(
+        self,
+        album_id: str,
+        album_users: Iterable[dict[str, str]],
+    ) -> Any:
+        users = self._album_users_payload(album_users)
+        if not users:
+            return []
+        escaped = urllib.parse.quote(album_id, safe="")
+        return self._send(
+            "PUT",
+            f"/albums/{escaped}/users",
+            body={"albumUsers": users},
+            retry_safe=True,
+        )
 
     def add_album_assets(self, album_id: str, asset_ids: Iterable[str]) -> Any:
         ids = list(asset_ids)

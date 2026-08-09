@@ -19,13 +19,16 @@ from albumai_service.app import (  # noqa: E402
     RECONCILE_WORK_KEY,
     AlbumAiService,
 )
+from albumai_service.config import ReconcileConfig  # noqa: E402
 from albumai_service.controller_state import (  # noqa: E402
     ControllerState,
     LogicalPlanRecord,
+    ManagedAlbumRecord,
 )
 from albumai_service.health import HealthState  # noqa: E402
 from albumai_service.scanner import SCANNER_PENDING_PLANNING_KEY  # noqa: E402
 from albumai_service.reconcile import ReconcileResult  # noqa: E402
+from tests.service.test_reconcile import FakeImmichClient  # noqa: E402
 
 
 def make_plan(
@@ -249,6 +252,252 @@ class ReconcileWorkPersistenceTests(unittest.TestCase):
             self.assertEqual(
                 state.list_reconciled_plans(self.server), [reconciled]
             )
+
+
+class HistoricalNameMigrationCycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory(
+            prefix="immich-albumai-name-cycle-"
+        )
+        self.database_path = (
+            Path(self.temporary_directory.name) / "controller.sqlite3"
+        )
+        self.server = "server-a"
+        self.state: ControllerState | None = None
+
+    def tearDown(self) -> None:
+        if self.state is not None:
+            self.state.close()
+        self.temporary_directory.cleanup()
+
+    @staticmethod
+    def reconcile_config(
+        mode: str,
+        share_with_user_ids: tuple[str, ...] = (),
+    ) -> ReconcileConfig:
+        return ReconcileConfig(
+            mode=mode,
+            marker_prefix="AlbumAI managed:v1",
+            add_batch_size=100,
+            remove_batch_size=50,
+            maximum_removals_per_run=200,
+            maximum_removal_fraction=1.0,
+            share_with_user_ids=share_with_user_ids,
+            shared_user_role="viewer",
+        )
+
+    def run_cycle(
+        self,
+        mode: str,
+        client_type: type[FakeImmichClient] = FakeImmichClient,
+        *,
+        share_with_user_ids: tuple[str, ...] = (),
+        include_previous_active: bool = True,
+        logical_history_only: bool = False,
+    ) -> tuple[list[ReconcileResult], FakeImmichClient, ControllerState]:
+        logical_id = "month:2020-01"
+        marker = f"[AlbumAI managed:v1; logicalId={logical_id}]"
+        historical = LogicalPlanRecord(
+            logical_id=logical_id,
+            kind="monthly-family",
+            source_plan_id=logical_id,
+            name="AI draft - Family - 2020-01",
+            window_start="2020-01-01",
+            window_end=None,
+            membership=frozenset({"asset-a"}),
+            plan={"planId": logical_id},
+            active=True,
+        )
+        state = ControllerState(self.database_path)
+        self.state = state
+        if logical_history_only:
+            state.replace_logical_plans(self.server, [historical])
+        else:
+            state.replace_reconciled_plans(self.server, [historical])
+        state.bind_managed_album(
+            self.server,
+            ManagedAlbumRecord(logical_id, "album-existing", marker),
+        )
+        client = client_type()
+        client.albums["album-existing"] = {
+            "id": "album-existing",
+            "albumName": "AI draft - Family - 2020-01",
+            "description": f"Managed by test\n{marker}",
+            "ownerId": client.current_user_id,
+            "albumUsers": [
+                {"role": "owner", "user": {"id": client.current_user_id}}
+            ],
+        }
+        client.memberships["album-existing"] = {"asset-a"}
+
+        service = AlbumAiService.__new__(AlbumAiService)
+        service.client = client
+        service.controller_state = state
+        service.config = SimpleNamespace(
+            reconcile=self.reconcile_config(mode, share_with_user_ids)
+        )
+        with patch("albumai_service.app._log"):
+            results = service._reconcile_cycle(
+                self.server,
+                current=[],
+                previous_active=(
+                    [historical] if include_previous_active else []
+                ),
+            )
+        return results, client, state
+
+    def test_add_only_migrates_previous_only_legacy_album(self) -> None:
+        results, client, state = self.run_cycle("add-only")
+
+        self.assertEqual(
+            client.albums["album-existing"]["albumName"], "Family - 2020-01"
+        )
+        self.assertEqual(sum(result.renamed for result in results), 1)
+        self.assertEqual(
+            state.get_value(
+                self.server, "service.legacy-draft-name-migration-v1"
+            ),
+            "complete",
+        )
+
+    def test_dry_run_plans_previous_only_rename_without_mutation(self) -> None:
+        results, client, state = self.run_cycle("dry-run")
+
+        self.assertEqual(
+            client.albums["album-existing"]["albumName"],
+            "AI draft - Family - 2020-01",
+        )
+        self.assertEqual(sum(result.planned_renames for result in results), 1)
+        self.assertEqual(sum(result.renamed for result in results), 0)
+        self.assertIsNone(
+            state.get_value(
+                self.server, "service.legacy-draft-name-migration-v1"
+            )
+        )
+
+    def test_managed_sync_migrates_without_authorizing_unrelated_removal(self) -> None:
+        results, client, _state = self.run_cycle("managed-sync")
+
+        self.assertEqual(
+            client.albums["album-existing"]["albumName"], "Family - 2020-01"
+        )
+        self.assertEqual(sum(result.renamed for result in results), 1)
+        self.assertEqual(client.remove_calls, [])
+
+    def test_blocked_rename_remains_retryable_and_prevents_removal(self) -> None:
+        class RejectingRenameClient(FakeImmichClient):
+            def update_album_name(self, album_id: str, name: str) -> dict:
+                raise RuntimeError("album.update is unavailable")
+
+        results, client, state = self.run_cycle(
+            "managed-sync", RejectingRenameClient
+        )
+
+        self.assertTrue(any(result.status == "blocked" for result in results))
+        self.assertEqual(client.remove_calls, [])
+        self.assertIsNone(
+            state.get_value(
+                self.server, "service.legacy-draft-name-migration-v1"
+            )
+        )
+
+    def test_add_only_shares_previous_only_managed_album(self) -> None:
+        recipient = "00000000-0000-4000-8000-000000000002"
+
+        results, client, _state = self.run_cycle(
+            "add-only", share_with_user_ids=(recipient,)
+        )
+
+        self.assertEqual(sum(result.planned_shares for result in results), 1)
+        self.assertEqual(sum(result.shared for result in results), 1)
+        self.assertEqual(
+            client.share_calls,
+            [("album-existing", ((recipient, "viewer"),))],
+        )
+
+    def test_dry_run_reports_historical_share_without_mutation(self) -> None:
+        recipient = "00000000-0000-4000-8000-000000000002"
+
+        results, client, _state = self.run_cycle(
+            "dry-run", share_with_user_ids=(recipient,)
+        )
+
+        self.assertEqual(sum(result.planned_shares for result in results), 1)
+        self.assertEqual(sum(result.shared for result in results), 0)
+        self.assertEqual(client.share_calls, [])
+
+    def test_disabled_does_not_share_historical_album(self) -> None:
+        recipient = "00000000-0000-4000-8000-000000000002"
+
+        results, client, _state = self.run_cycle(
+            "disabled", share_with_user_ids=(recipient,)
+        )
+
+        self.assertEqual(sum(result.planned_shares for result in results), 0)
+        self.assertEqual(client.share_calls, [])
+
+    def test_inactive_historical_album_is_still_shared(self) -> None:
+        recipient = "00000000-0000-4000-8000-000000000002"
+
+        results, client, _state = self.run_cycle(
+            "managed-sync",
+            share_with_user_ids=(recipient,),
+            include_previous_active=False,
+        )
+
+        self.assertEqual(sum(result.planned_shares for result in results), 1)
+        self.assertEqual(sum(result.shared for result in results), 1)
+        self.assertEqual(len(client.share_calls), 1)
+
+    def test_unpromoted_logical_history_album_is_still_shared(self) -> None:
+        recipient = "00000000-0000-4000-8000-000000000002"
+
+        results, client, _state = self.run_cycle(
+            "add-only",
+            share_with_user_ids=(recipient,),
+            include_previous_active=False,
+            logical_history_only=True,
+        )
+
+        self.assertEqual(sum(result.planned_shares for result in results), 1)
+        self.assertEqual(sum(result.shared for result in results), 1)
+        self.assertEqual(len(client.share_calls), 1)
+
+    def test_historical_share_failure_is_retryable(self) -> None:
+        class RejectOnceClient(FakeImmichClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.rejected = False
+
+            def add_album_users(self, album_id, album_users):
+                if not self.rejected:
+                    self.rejected = True
+                    raise RuntimeError("temporary albumUser.create failure")
+                return super().add_album_users(album_id, album_users)
+
+        recipient = "00000000-0000-4000-8000-000000000002"
+        first, client, state = self.run_cycle(
+            "add-only",
+            RejectOnceClient,
+            share_with_user_ids=(recipient,),
+        )
+        service = AlbumAiService.__new__(AlbumAiService)
+        service.client = client
+        service.controller_state = state
+        service.config = SimpleNamespace(
+            reconcile=self.reconcile_config("add-only", (recipient,))
+        )
+
+        with patch("albumai_service.app._log"):
+            second = service._reconcile_cycle(
+                self.server, current=[], previous_active=[]
+            )
+
+        self.assertTrue(any(result.status == "blocked" for result in first))
+        self.assertEqual(sum(result.planned_shares for result in first), 1)
+        self.assertEqual(sum(result.shared for result in first), 0)
+        self.assertFalse(any(result.status == "blocked" for result in second))
+        self.assertEqual(sum(result.shared for result in second), 1)
 
 
 class PlanningPhaseHealthTests(unittest.TestCase):

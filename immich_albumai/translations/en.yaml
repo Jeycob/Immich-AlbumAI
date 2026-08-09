@@ -65,6 +65,12 @@ configuration:
       maximum_removal_fraction:
         name: Maximum removal fraction
         description: Per-source removal ceiling from 0 to 1.
+      share_with_user_ids:
+        name: Share with users
+        description: Immich user UUIDs that should receive every managed album. Removing an ID does not revoke existing access.
+      shared_user_role:
+        name: Shared user role
+        description: Give shared users viewer access, or editor access so they can contribute assets.
   planning:
     name: Planning output
     description: Configure incomplete-month handling and retained run evidence.
