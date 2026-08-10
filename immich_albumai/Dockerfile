@@ -1,6 +1,6 @@
 FROM mcr.microsoft.com/powershell:7.4-debian-12
 
-ARG BUILD_VERSION="0.3.0"
+ARG BUILD_VERSION="0.4.0"
 ARG BUILD_ARCH="amd64"
 
 LABEL \
@@ -8,7 +8,7 @@ LABEL \
   io.hass.type="app" \
   io.hass.arch="${BUILD_ARCH}" \
   io.hass.name="Immich AlbumAI" \
-  io.hass.description="Low-impact automatic trip and family album planning for Immich" \
+  io.hass.description="Low-impact shared trip and family album planning for Immich" \
   io.hass.url="https://github.com/Jeycob/Immich-AlbumAI" \
   org.opencontainers.image.source="https://github.com/Jeycob/Immich-AlbumAI" \
   org.opencontainers.image.version="${BUILD_VERSION}"

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ from albumai_service.scanner import (  # noqa: E402
     INCREMENTAL_CURSOR_KEY,
     SCANNER_PENDING_PLANNING_KEY,
     AssetScanner,
+    export_combined_snapshot,
 )
 from albumai_service.state import AssetStateStore  # noqa: E402
 
@@ -33,10 +35,10 @@ INITIAL_SCAN_TIME = datetime(2030, 1, 2, 10, 0, tzinfo=timezone.utc)
 INCREMENTAL_SCAN_TIME = datetime(2030, 1, 2, 11, 0, tzinfo=timezone.utc)
 
 
-def make_asset(asset_id: str = "asset-a") -> dict:
+def make_asset(asset_id: str = "asset-a", *, owner_id: str = OWNER_ID) -> dict:
     return {
         "id": asset_id,
-        "ownerId": OWNER_ID,
+        "ownerId": owner_id,
         "type": "IMAGE",
         "checksum": f"checksum-{asset_id}",
         "createdAt": "2030-01-02T09:00:00.000Z",
@@ -66,7 +68,8 @@ class FakeImmichClient:
 
     api_url = "https://photos.example/api"
 
-    def __init__(self) -> None:
+    def __init__(self, owner_id: str = OWNER_ID) -> None:
+        self.owner_id = owner_id
         self._batches: deque[tuple[list[dict], Exception | None]] = deque()
         self.queries: list[MetadataQuery] = []
 
@@ -82,7 +85,7 @@ class FakeImmichClient:
         return {"major": 3, "minor": 1, "patch": 0}
 
     def get_current_user(self) -> dict:
-        return {"id": OWNER_ID}
+        return {"id": self.owner_id}
 
     def iter_metadata(self, query: MetadataQuery):
         self.queries.append(query)
@@ -111,6 +114,7 @@ class AssetScannerTests(unittest.TestCase):
         initial = self.scanner.scan(full=True, now=INITIAL_SCAN_TIME)
         self.assertTrue(initial.full_scan)
         self.assertTrue(initial.requires_planning)
+        self.identity = initial.identity
         self.server = initial.identity.fingerprint
         # Simulate the service durably enqueueing the initial planning run.
         self.controller_state.set_value(
@@ -338,6 +342,43 @@ class AssetScannerTests(unittest.TestCase):
 
         self.assertTrue(result.requires_planning)
         self.assertEqual(result.membership_changed_count, 1)
+
+    def test_combined_snapshot_merges_accounts_and_only_deduplicates_exact_bytes(
+        self,
+    ) -> None:
+        second_owner = "owner-secondary"
+        second_client = FakeImmichClient(second_owner)
+        second_scanner = AssetScanner(
+            second_client, self.asset_store, self.controller_state
+        )
+        exact_copy = make_asset("asset-a-copy", owner_id=second_owner)
+        exact_copy["checksum"] = self.original["checksum"]
+        edited_copy = make_asset("asset-a-edited", owner_id=second_owner)
+        edited_copy["checksum"] = "checksum-edited-copy"
+        unique = make_asset("asset-b", owner_id=second_owner)
+        second_client.queue_scan([exact_copy, edited_copy, unique])
+        second_result = second_scanner.scan(
+            full=True,
+            now=datetime(2030, 1, 3, 10, 0, tzinfo=timezone.utc),
+        )
+
+        output_path = Path(self.temporary_directory.name) / "household.json"
+        exported = export_combined_snapshot(
+            self.asset_store,
+            output_path,
+            (self.identity, second_result.identity),
+        )
+        payload = json.loads(output_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(exported.account_count, 2)
+        self.assertEqual(exported.asset_count, 3)
+        self.assertEqual(exported.deduplicated_count, 1)
+        self.assertEqual(payload["accountCount"], 2)
+        self.assertEqual(payload["deduplicatedExactCopies"], 1)
+        self.assertEqual(
+            [asset["id"] for asset in payload["assets"]],
+            ["asset-a", "asset-a-edited", "asset-b"],
+        )
 
     def test_incremental_scan_detects_archive_visibility_transition(self) -> None:
         archived = self._mark_updated(self.original)

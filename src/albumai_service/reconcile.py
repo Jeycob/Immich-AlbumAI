@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from .config import ReconcileConfig
 from .controller_state import (
@@ -76,11 +76,18 @@ class AlbumReconciler:
         state: ControllerState,
         server_fingerprint: str,
         config: ReconcileConfig,
+        *,
+        additional_album_users: tuple[dict[str, str], ...] = (),
+        asset_clients: Mapping[str, ImmichClient] | None = None,
+        addition_client_order: tuple[ImmichClient, ...] = (),
     ) -> None:
         self.client = client
         self.state = state
         self.server = server_fingerprint
         self.config = config
+        self.additional_album_users = additional_album_users
+        self.asset_clients = asset_clients
+        self.addition_client_order = addition_client_order or (client,)
         self._owner_loaded = False
         self._expected_owner_id: str | None = None
         self._persisted_plan_names: dict[str, str] | None = None
@@ -97,8 +104,14 @@ class AlbumReconciler:
         return self._persisted_plan_names.get(logical_id)
 
     def _configured_album_users(self) -> tuple[dict[str, str], ...]:
-        user_ids = tuple(getattr(self.config, "share_with_user_ids", ()))
-        if not user_ids:
+        configured = [
+            {"userId": user_id, "role": str(self.config.shared_user_role)}
+            for user_id in tuple(
+                getattr(self.config, "share_with_user_ids", ())
+            )
+        ]
+        configured.extend(dict(target) for target in self.additional_album_users)
+        if not configured:
             return ()
         owner_id = self._load_expected_owner_id()
         if not owner_id:
@@ -106,12 +119,27 @@ class AlbumReconciler:
                 "Cannot validate shared-album recipients because the current "
                 "Immich user ID is unavailable"
             )
-        if owner_id in user_ids:
-            raise RuntimeError(
-                "albums.shareWithUserIds must not contain the API-key owner"
-            )
-        role = str(getattr(self.config, "shared_user_role", "viewer"))
-        return tuple({"userId": user_id, "role": role} for user_id in user_ids)
+        by_user: dict[str, str] = {}
+        order: list[str] = []
+        for target in configured:
+            user_id = str(target.get("userId") or "").strip()
+            role = str(target.get("role") or "").strip()
+            if not user_id or role not in {"viewer", "editor"}:
+                raise RuntimeError("Configured shared-album user is invalid")
+            if user_id == owner_id:
+                raise RuntimeError(
+                    "Shared-album recipients must not contain the API-key owner"
+                )
+            if user_id not in by_user:
+                order.append(user_id)
+                by_user[user_id] = role
+            elif role == "editor":
+                # A contributor API key must be able to add its own assets.
+                by_user[user_id] = "editor"
+        return tuple(
+            {"userId": user_id, "role": by_user[user_id]}
+            for user_id in order
+        )
 
     @staticmethod
     def _album_user_roles(album: dict) -> dict[str, str]:
@@ -149,6 +177,22 @@ class AlbumReconciler:
 
         album = self.client.get_album(album_id)
         current_roles = self._album_user_roles(album)
+        insufficient_editors = tuple(
+            target["userId"]
+            for target in configured
+            if target["role"] == "editor"
+            and target["userId"] in current_roles
+            and current_roles[target["userId"]] not in {"editor", "owner"}
+        )
+        if insufficient_editors:
+            return (
+                len(configured),
+                0,
+                "Configured contributor account is already shared as a viewer. "
+                "Change its role to editor in Immich before AlbumAI can merge "
+                "that user's photos into this album: "
+                + ", ".join(insufficient_editors),
+            )
         missing = tuple(
             target for target in configured if target["userId"] not in current_roles
         )
@@ -636,26 +680,57 @@ class AlbumReconciler:
 
             if not album_id:
                 raise RuntimeError("Resolved album has no ID")
-            for batch in _batches(snapshot.diff.to_add, self.config.add_batch_size):
-                self._journal(plan.logical_id, "add", batch, "attempting")
-                self.client.add_album_assets(album_id, batch)
-                confirmed = self.client.get_album_asset_ids(album_id) & batch
-                missing = batch - confirmed
-                if confirmed:
-                    self.state.mark_assets_added(
-                        self.server, plan.logical_id, confirmed
-                    )
-                    added += len(confirmed)
-                    self._journal(
-                        plan.logical_id, "add", confirmed, "confirmed"
-                    )
-                if missing:
-                    self._journal(
-                        plan.logical_id, "add", missing, "not-applied"
-                    )
-                    raise RuntimeError(
-                        f"Only {len(confirmed)} of {len(batch)} additions were confirmed"
-                    )
+            additions_by_client: dict[ImmichClient, set[str]] = {}
+            for asset_id in snapshot.diff.to_add:
+                if self.asset_clients is None:
+                    addition_client = self.client
+                else:
+                    addition_client = self.asset_clients.get(asset_id)
+                    if addition_client is None:
+                        raise RuntimeError(
+                            f"No configured Immich account owns planned asset {asset_id}"
+                        )
+                additions_by_client.setdefault(addition_client, set()).add(asset_id)
+
+            ordered_clients = [
+                candidate
+                for candidate in self.addition_client_order
+                if candidate in additions_by_client
+            ]
+            ordered_clients.extend(
+                sorted(
+                    (
+                        candidate
+                        for candidate in additions_by_client
+                        if candidate not in ordered_clients
+                    ),
+                    key=id,
+                )
+            )
+            for addition_client in ordered_clients:
+                client_assets = additions_by_client[addition_client]
+                for batch in _batches(
+                    client_assets, self.config.add_batch_size
+                ):
+                    self._journal(plan.logical_id, "add", batch, "attempting")
+                    addition_client.add_album_assets(album_id, batch)
+                    confirmed = self.client.get_album_asset_ids(album_id) & batch
+                    missing = batch - confirmed
+                    if confirmed:
+                        self.state.mark_assets_added(
+                            self.server, plan.logical_id, confirmed
+                        )
+                        added += len(confirmed)
+                        self._journal(
+                            plan.logical_id, "add", confirmed, "confirmed"
+                        )
+                    if missing:
+                        self._journal(
+                            plan.logical_id, "add", missing, "not-applied"
+                        )
+                        raise RuntimeError(
+                            f"Only {len(confirmed)} of {len(batch)} additions were confirmed"
+                        )
 
             return ReconcileResult(
                 logical_id=plan.logical_id,

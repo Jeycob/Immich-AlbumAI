@@ -1,7 +1,7 @@
 name: Immich AlbumAI
-version: "0.3.0"
+version: "0.4.0"
 slug: immich_albumai
-description: Low-impact background planning and safe reconciliation of Immich trip and family albums
+description: Low-impact planning and safe reconciliation of shared Immich trip and family albums
 url: https://github.com/Jeycob/Immich-AlbumAI
 arch:
   - amd64
@@ -23,6 +23,7 @@ options:
     page_size: 500
     page_delay_milliseconds: 500
     request_timeout_seconds: 120
+  additional_accounts: []
   scheduler:
     poll_interval_minutes: 30
     incremental_overlap_minutes: 10
@@ -72,6 +73,9 @@ schema:
     page_size: "int(10,1000)"
     page_delay_milliseconds: "int(0,10000)"
     request_timeout_seconds: "int(10,600)"
+  additional_accounts:
+    - name: "str(1,100)"
+      api_key: "password(8,)"
   scheduler:
     poll_interval_minutes: "int(5,1440)"
     incremental_overlap_minutes: "int(1,1440)"

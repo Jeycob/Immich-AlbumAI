@@ -26,9 +26,14 @@ from albumai_service.controller_state import (  # noqa: E402
     ManagedAlbumRecord,
 )
 from albumai_service.health import HealthState  # noqa: E402
-from albumai_service.scanner import SCANNER_PENDING_PLANNING_KEY  # noqa: E402
 from albumai_service.reconcile import ReconcileResult  # noqa: E402
+from albumai_service.scanner import (  # noqa: E402
+    SCANNER_PENDING_PLANNING_KEY,
+    ServerIdentity,
+)
+from albumai_service.state import AssetStateStore  # noqa: E402
 from tests.service.test_reconcile import FakeImmichClient  # noqa: E402
+from tests.service.test_scanner import make_asset  # noqa: E402
 
 
 def make_plan(
@@ -530,7 +535,137 @@ class PlanningPhaseHealthTests(unittest.TestCase):
         self.assertEqual(log.call_count, 2)
 
 
+class MultiAccountOrchestrationTests(unittest.TestCase):
+    @staticmethod
+    def identity(user_id: str, fingerprint: str) -> ServerIdentity:
+        return ServerIdentity(
+            normalized_api_url="https://photos.example/api",
+            user_id=user_id,
+            version="3.1.0",
+            fingerprint=fingerprint,
+        )
+
+    def test_validate_accounts_rejects_two_keys_for_the_same_user(self) -> None:
+        primary = self.identity("owner-primary", "server-primary")
+        same_user = self.identity("owner-primary", "server-secondary")
+        service = AlbumAiService.__new__(AlbumAiService)
+        service.account_names = ("Primary", "Duplicate")
+        service.scanners = (
+            SimpleNamespace(validate_server=lambda: primary),
+            SimpleNamespace(validate_server=lambda: same_user),
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "already configured"):
+            service._validate_accounts()
+
+    def test_asset_client_map_routes_each_owner_and_rejects_id_collisions(
+        self,
+    ) -> None:
+        primary_identity = self.identity("owner-primary", "server-primary")
+        contributor_identity = self.identity(
+            "owner-contributor", "server-contributor"
+        )
+        primary_client = FakeImmichClient()
+        contributor_client = FakeImmichClient()
+        contributor_client.current_user_id = contributor_identity.user_id
+
+        with tempfile.TemporaryDirectory(prefix="albumai-account-map-") as root:
+            with AssetStateStore(Path(root) / "assets.sqlite3") as store:
+                store.upsert_assets(
+                    primary_identity.fingerprint,
+                    [make_asset("primary-asset", owner_id=primary_identity.user_id)],
+                )
+                store.upsert_assets(
+                    contributor_identity.fingerprint,
+                    [
+                        make_asset(
+                            "contributor-asset",
+                            owner_id=contributor_identity.user_id,
+                        )
+                    ],
+                )
+                service = AlbumAiService.__new__(AlbumAiService)
+                service.asset_state = store
+                service.client = primary_client
+                service.clients = (primary_client, contributor_client)
+                service.account_identities = (
+                    primary_identity,
+                    contributor_identity,
+                )
+
+                mapping = service._asset_client_map()
+
+                self.assertIs(mapping["primary-asset"], primary_client)
+                self.assertIs(mapping["contributor-asset"], contributor_client)
+
+                store.upsert_assets(
+                    contributor_identity.fingerprint,
+                    [
+                        make_asset(
+                            "primary-asset",
+                            owner_id=contributor_identity.user_id,
+                        )
+                    ],
+                )
+                with self.assertRaisesRegex(RuntimeError, "multiple accounts"):
+                    service._asset_client_map()
+
+
 class ScannerPlanningSignalTests(unittest.TestCase):
+    def test_pending_signal_from_either_account_is_durably_consumed(self) -> None:
+        changed_at = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+        primary_server = "server-primary"
+        contributor_server = "server-contributor"
+        identities = (
+            MultiAccountOrchestrationTests.identity(
+                "owner-primary", primary_server
+            ),
+            MultiAccountOrchestrationTests.identity(
+                "owner-contributor", contributor_server
+            ),
+        )
+
+        for pending_server in (primary_server, contributor_server):
+            with self.subTest(pending_server=pending_server):
+                with tempfile.TemporaryDirectory(
+                    prefix="albumai-multi-scanner-signal-"
+                ) as root:
+                    database_path = Path(root) / "controller.sqlite3"
+                    with ControllerState(database_path) as state:
+                        for server in (primary_server, contributor_server):
+                            state.set_value(
+                                server,
+                                SCANNER_PENDING_PLANNING_KEY,
+                                "1" if server == pending_server else "0",
+                            )
+                        service = AlbumAiService.__new__(AlbumAiService)
+                        service.controller_state = state
+                        service.account_identities = identities
+                        debounce = service._load_debounce(primary_server)
+
+                        self.assertTrue(
+                            service._consume_scanner_planning_request(
+                                primary_server, debounce, changed_at
+                            )
+                        )
+                        persisted = service._load_debounce(primary_server)
+                        self.assertTrue(persisted.pending)
+                        self.assertEqual(persisted.first_change, changed_at)
+                        self.assertEqual(
+                            state.get_value(
+                                primary_server,
+                                SCANNER_PENDING_PLANNING_KEY,
+                            ),
+                            "0",
+                        )
+                        self.assertEqual(
+                            state.get_value(
+                                contributor_server,
+                                SCANNER_PENDING_PLANNING_KEY,
+                            ),
+                            "0",
+                        )
+
     def test_crash_between_debounce_write_and_acknowledgement_is_recoverable(
         self,
     ) -> None:

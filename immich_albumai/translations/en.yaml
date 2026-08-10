@@ -1,14 +1,14 @@
 configuration:
   immich:
     name: Immich connection
-    description: Connect to the Immich API and pace library reads.
+    description: Connect the primary and optional contributor accounts to one Immich server and pace library reads.
     fields:
       api_url:
         name: API URL
         description: Reachable Immich base URL including /api.
       api_key:
         name: API key
-        description: Least-privileged Immich API key for the selected album mode.
+        description: API key for the primary account that owns every managed album.
       page_size:
         name: Page size
         description: Maximum assets requested from Immich per page.
@@ -18,6 +18,16 @@ configuration:
       request_timeout_seconds:
         name: Request timeout
         description: Timeout in seconds for one Immich API request.
+  additional_accounts:
+    name: Additional Immich accounts
+    description: Optional named users and their API keys. Their private assets are merged into the primary account's shared albums, and each user is automatically added as an editor.
+    fields:
+      name:
+        name: Account label
+        description: A unique human-readable label used only in AlbumAI logs and status.
+      api_key:
+        name: API key
+        description: API key created while signed in as this contributing Immich user.
   scheduler:
     name: Background schedule
     description: Control polling, debounce, full scans, reconciliation, and retries.
@@ -67,10 +77,10 @@ configuration:
         description: Per-source removal ceiling from 0 to 1.
       share_with_user_ids:
         name: Share with users
-        description: Immich user UUIDs that should receive every managed album. Removing an ID does not revoke existing access.
+        description: Recipient-only Immich user UUIDs that should receive every managed album without contributing a private library. Removing an ID does not revoke existing access.
       shared_user_role:
         name: Shared user role
-        description: Give shared users viewer access, or editor access so they can contribute assets.
+        description: Role for recipient-only shares. Additional accounts are always editors so they can contribute their own assets.
   planning:
     name: Planning output
     description: Configure incomplete-month handling and retained run evidence.

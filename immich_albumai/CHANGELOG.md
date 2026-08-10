@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- Add optional `additional_accounts` credentials for combining several users' private libraries into one household plan.
+- Keep one primary owner for every managed album and automatically share it with configured contributor accounts as editors.
+- Add each user's assets with that user's own API key, so private libraries can contribute to the same shared album without copying originals.
+- Deduplicate only byte-identical assets with the same Immich checksum; edited or merely similar photos remain in the album.
+- Keep API keys in protected runtime files and out of generated configuration summaries and logs.
+
 ## 0.3.0
 
 - Add optional shared-album recipients through `albums.share_with_user_ids`.

@@ -14,12 +14,19 @@ class ConfigurationError(ValueError):
 
 
 @dataclass(frozen=True)
+class ImmichAccountConfig:
+    name: str
+    api_key: str
+
+
+@dataclass(frozen=True)
 class ImmichConfig:
     api_url: str
     api_key: str
     page_size: int
     request_timeout_seconds: int
     page_delay_seconds: float
+    additional_accounts: tuple[ImmichAccountConfig, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +147,19 @@ def _duration_seconds(section: dict[str, Any], name: str, default_minutes: int) 
     return max(1, int(minutes * 60))
 
 
+def _read_key_file(path_value: Any, label: str) -> str:
+    path = Path(str(path_value or ""))
+    if not str(path_value or "").strip():
+        raise ConfigurationError(f"{label} must be a non-empty path")
+    try:
+        key = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError as exc:
+        raise ConfigurationError(f"Missing API key file configured by {label}") from exc
+    if not key:
+        raise ConfigurationError(f"API key file configured by {label} is empty")
+    return key
+
+
 def _read_api_key(immich: dict[str, Any]) -> str:
     key = os.environ.get("IMMICH_API_KEY", "").strip()
     if key:
@@ -150,16 +170,57 @@ def _read_api_key(immich: dict[str, Any]) -> str:
         or immich.get("apiKeyFile")
         or "/run/secrets/immich_api_key"
     )
-    path = Path(configured_path)
-    try:
-        key = path.read_text(encoding="utf-8").strip()
-    except FileNotFoundError as exc:
-        raise ConfigurationError(
-            "Set IMMICH_API_KEY or provide immich.apiKeyFile"
-        ) from exc
-    if not key:
-        raise ConfigurationError(f"API key file is empty: {path}")
-    return key
+    return _read_key_file(configured_path, "immich.apiKeyFile")
+
+
+def _read_additional_accounts(immich: dict[str, Any]) -> tuple[ImmichAccountConfig, ...]:
+    raw_accounts = immich.get("additionalAccounts", [])
+    if not isinstance(raw_accounts, list):
+        raise ConfigurationError("immich.additionalAccounts must be a list")
+
+    accounts: list[ImmichAccountConfig] = []
+    names: set[str] = set()
+    key_files: set[str] = set()
+    for index, raw_account in enumerate(raw_accounts):
+        label = f"immich.additionalAccounts[{index}]"
+        if not isinstance(raw_account, dict):
+            raise ConfigurationError(f"{label} must be an object")
+        account = dict(raw_account)
+        _reject_unknown_keys(account, {"name", "apiKeyFile"}, label)
+        name_value = account.get("name")
+        if not isinstance(name_value, str):
+            raise ConfigurationError(f"{label}.name must be a string")
+        name = name_value.strip()
+        if (
+            not name
+            or name != name_value
+            or len(name) > 100
+            or any(character in name for character in "\r\n\x00")
+        ):
+            raise ConfigurationError(
+                f"{label}.name must be a trimmed single-line value up to 100 characters"
+            )
+        identity = name.casefold()
+        if identity in names:
+            raise ConfigurationError("immich.additionalAccounts contains a duplicate name")
+        names.add(identity)
+
+        key_file_value = account.get("apiKeyFile")
+        if not isinstance(key_file_value, str) or not key_file_value.strip():
+            raise ConfigurationError(f"{label}.apiKeyFile must be a non-empty path")
+        key_file = str(Path(key_file_value).expanduser())
+        if key_file in key_files:
+            raise ConfigurationError(
+                "immich.additionalAccounts cannot reuse an API key file"
+            )
+        key_files.add(key_file)
+        accounts.append(
+            ImmichAccountConfig(
+                name=name,
+                api_key=_read_key_file(key_file, f"{label}.apiKeyFile"),
+            )
+        )
+    return tuple(accounts)
 
 
 def load_config(path: Path) -> ServiceConfig:
@@ -198,6 +259,7 @@ def load_config(path: Path) -> ServiceConfig:
         {
             "apiUrl",
             "apiKeyFile",
+            "additionalAccounts",
             "pageSize",
             "pageDelayMilliseconds",
             "requestTimeoutSeconds",
@@ -358,6 +420,7 @@ def load_config(path: Path) -> ServiceConfig:
                 "immich.requestTimeoutSeconds",
             ),
             page_delay_seconds=page_delay_milliseconds / 1000.0,
+            additional_accounts=_read_additional_accounts(immich_raw),
         ),
         scheduler=SchedulerConfig(
             poll_interval_seconds=poll,

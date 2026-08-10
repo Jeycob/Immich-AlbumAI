@@ -44,6 +44,8 @@ class SnapshotExport:
     asset_count: int
     full_scan_generation: int
     membership_digest: str
+    deduplicated_count: int = 0
+    account_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -440,6 +442,86 @@ class AssetScanner:
         )
 
 
+def export_combined_snapshot(
+    asset_store: AssetStateStore,
+    destination: str | Path,
+    identities: tuple[ServerIdentity, ...],
+) -> SnapshotExport:
+    """Publish one deterministic household snapshot from owner-scoped stores.
+
+    Account order is significant: when two users uploaded the exact same bytes,
+    the first configured account wins. This removes only byte-identical copies;
+    visually similar or edited photos remain independent assets.
+    """
+
+    if not identities:
+        raise ValueError("At least one Immich account is required")
+
+    assets: list[dict[str, Any]] = []
+    seen_asset_ids: set[str] = set()
+    seen_checksums: set[str] = set()
+    generations: list[int] = []
+    digest_material: list[dict[str, str]] = []
+    deduplicated = 0
+
+    for identity in identities:
+        records = asset_store.list_assets(identity.fingerprint)
+        active = _active_records(records, identity.user_id)
+        generations.append(
+            asset_store.get_completed_full_generation(identity.fingerprint)
+        )
+        digest_material.append(
+            {
+                "fingerprint": identity.fingerprint,
+                "membership": _active_membership_digest(
+                    records, identity.user_id
+                ),
+            }
+        )
+        for record in active:
+            asset_id = record.asset_id
+            if asset_id in seen_asset_ids:
+                raise RuntimeError(
+                    f"Immich returned asset ID {asset_id} for multiple accounts"
+                )
+            seen_asset_ids.add(asset_id)
+            checksum = str(record.metadata.get("checksum") or "").strip()
+            if checksum and checksum in seen_checksums:
+                deduplicated += 1
+                continue
+            if checksum:
+                seen_checksums.add(checksum)
+            assets.append(record.metadata)
+
+    membership_digest = "sha256:" + hashlib.sha256(
+        json.dumps(
+            digest_material,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    primary = identities[0]
+    payload = {
+        "schemaVersion": SNAPSHOT_SCHEMA_VERSION,
+        "serverFingerprint": primary.fingerprint,
+        "fullScanGeneration": min(generations),
+        "assetCount": len(assets),
+        "accountCount": len(identities),
+        "deduplicatedExactCopies": deduplicated,
+        "assets": assets,
+    }
+    path = Path(destination).expanduser().resolve()
+    _atomic_write_json(path, payload)
+    return SnapshotExport(
+        path=path,
+        asset_count=len(assets),
+        full_scan_generation=min(generations),
+        membership_digest=membership_digest,
+        deduplicated_count=deduplicated,
+        account_count=len(identities),
+    )
+
+
 Scanner = AssetScanner
 
 
@@ -457,5 +539,6 @@ __all__ = [
     "SnapshotExport",
     "UnsupportedImmichVersion",
     "compute_server_fingerprint",
+    "export_combined_snapshot",
     "normalize_api_url",
 ]

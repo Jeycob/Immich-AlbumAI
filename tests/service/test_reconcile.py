@@ -303,6 +303,85 @@ class ReconcileTests(unittest.TestCase):
         )
         self.assertEqual(self.client.share_calls, [])
 
+    def test_contributor_is_shared_as_editor_and_adds_its_own_asset(self) -> None:
+        contributor_id = "00000000-0000-4000-8000-000000000002"
+        contributor = FakeImmichClient()
+        contributor.current_user_id = contributor_id
+        contributor.albums = self.client.albums
+        contributor.memberships = self.client.memberships
+        reconciler = AlbumReconciler(
+            self.client,
+            self.state,
+            self.server,
+            config("add-only"),
+            additional_album_users=(
+                {"userId": contributor_id, "role": "editor"},
+            ),
+            asset_clients={
+                "primary-asset": self.client,
+                "contributor-asset": contributor,
+            },
+            addition_client_order=(self.client, contributor),
+        )
+
+        result = reconciler.reconcile(
+            plan({"primary-asset", "contributor-asset"})
+        )
+
+        self.assertEqual(result.status, "applied")
+        self.assertEqual(result.added, 2)
+        self.assertEqual(result.shared, 1)
+        self.assertEqual(
+            self.client.create_album_user_calls,
+            [((contributor_id, "editor"),)],
+        )
+        self.assertEqual(
+            self.client.add_calls,
+            [("album-1", frozenset({"primary-asset"}))],
+        )
+        self.assertEqual(
+            contributor.add_calls,
+            [("album-1", frozenset({"contributor-asset"}))],
+        )
+        self.assertEqual(
+            self.client.memberships["album-1"],
+            {"primary-asset", "contributor-asset"},
+        )
+
+    def test_existing_viewer_contributor_blocks_before_asset_addition(self) -> None:
+        contributor_id = "00000000-0000-4000-8000-000000000002"
+        contributor = FakeImmichClient()
+        contributor.current_user_id = contributor_id
+        contributor.albums = self.client.albums
+        contributor.memberships = self.client.memberships
+        self.bind_album("trip:logical-1", "album-existing", {"primary-asset"})
+        self.client.albums["album-existing"]["albumUsers"].append(
+            {"role": "viewer", "user": {"id": contributor_id}}
+        )
+        reconciler = AlbumReconciler(
+            self.client,
+            self.state,
+            self.server,
+            config("add-only"),
+            additional_album_users=(
+                {"userId": contributor_id, "role": "editor"},
+            ),
+            asset_clients={
+                "primary-asset": self.client,
+                "contributor-asset": contributor,
+            },
+            addition_client_order=(self.client, contributor),
+        )
+
+        result = reconciler.reconcile(
+            plan({"primary-asset", "contributor-asset"})
+        )
+
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("Change its role to editor", result.detail or "")
+        self.assertEqual(self.client.add_calls, [])
+        self.assertEqual(contributor.add_calls, [])
+
     def test_existing_album_adds_only_missing_recipient_and_preserves_roles(self) -> None:
         logical_id = "trip:logical-1"
         existing = "00000000-0000-4000-8000-000000000002"

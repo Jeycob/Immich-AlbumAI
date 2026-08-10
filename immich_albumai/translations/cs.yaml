@@ -1,14 +1,14 @@
 configuration:
   immich:
     name: Připojení k Immich
-    description: Připojení k API Immich a omezení zátěže při čtení knihovny.
+    description: Připojení hlavního a volitelných přispívajících účtů k jednomu serveru Immich a omezení zátěže při čtení knihoven.
     fields:
       api_url:
         name: URL API
         description: Dosažitelná základní URL Immich včetně /api.
       api_key:
         name: Klíč API
-        description: Klíč Immich s nejmenšími oprávněními potřebnými pro zvolený režim alb.
+        description: Klíč API hlavního účtu, který vlastní všechna spravovaná alba.
       page_size:
         name: Velikost stránky
         description: Nejvyšší počet položek načtených z Immich v jednom požadavku.
@@ -18,6 +18,16 @@ configuration:
       request_timeout_seconds:
         name: Časový limit požadavku
         description: Časový limit jednoho požadavku na API Immich v sekundách.
+  additional_accounts:
+    name: Další účty Immich
+    description: Volitelní pojmenovaní uživatelé a jejich klíče API. Jejich soukromé položky se spojí do sdílených alb hlavního účtu a každý uživatel se automaticky přidá jako editor.
+    fields:
+      name:
+        name: Název účtu
+        description: Jedinečný čitelný název používaný pouze v logu a stavu AlbumAI.
+      api_key:
+        name: Klíč API
+        description: Klíč API vytvořený po přihlášení jako tento přispívající uživatel Immich.
   scheduler:
     name: Plán běhu na pozadí
     description: Nastavení kontrol, odkladu plánování, úplných skenů, synchronizace a opakování.
@@ -67,10 +77,10 @@ configuration:
         description: Limit podílu odebrání z jednoho zdroje v rozsahu 0 až 1.
       share_with_user_ids:
         name: Sdílet s uživateli
-        description: UUID uživatelů Immich, kteří mají dostat každé spravované album. Odebrání ID neruší již existující přístup.
+        description: UUID příjemců, kteří mají dostat každé spravované album bez zahrnutí své soukromé knihovny. Odebrání ID neruší již existující přístup.
       shared_user_role:
         name: Role sdíleného uživatele
-        description: Role viewer umožní prohlížení; role editor také přidávání položek.
+        description: Role pro příjemce bez skenování knihovny. Další účty jsou vždy editoři, aby mohly přidat vlastní položky.
   planning:
     name: Výstup plánování
     description: Nastavení neúplného měsíce a uchovávání výsledků běhů.

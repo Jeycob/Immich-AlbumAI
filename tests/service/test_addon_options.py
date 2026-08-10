@@ -206,6 +206,79 @@ class AddonOptionsTests(unittest.TestCase):
                     files[name].read_text(encoding="utf-8"),
                 )
 
+    def test_additional_account_keys_are_written_only_to_separate_secret_files(
+        self,
+    ) -> None:
+        options = valid_options()
+        options["additional_accounts"] = [
+            {"name": "Partner", "api_key": "partner-secret-key"},
+            {"name": "Child", "api_key": "child-secret-key"},
+        ]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary) / "runtime"
+            prepared = self.prepare(options, runtime=runtime)
+            files = write_runtime_files(prepared, runtime)
+
+            self.assertEqual(prepared.summary["immichAccountCount"], 3)
+            self.assertEqual(
+                prepared.service_config["immich"]["additionalAccounts"],
+                [
+                    {
+                        "name": "Partner",
+                        "apiKeyFile": (runtime / "immich_api_key_1").as_posix(),
+                    },
+                    {
+                        "name": "Child",
+                        "apiKeyFile": (runtime / "immich_api_key_2").as_posix(),
+                    },
+                ],
+            )
+            self.assertEqual(
+                files["secret_1"].read_text(encoding="utf-8").strip(),
+                "partner-secret-key",
+            )
+            self.assertEqual(
+                files["secret_2"].read_text(encoding="utf-8").strip(),
+                "child-secret-key",
+            )
+
+            generated_json = "\n".join(
+                files[name].read_text(encoding="utf-8")
+                for name in ("service", "event", "family")
+            )
+            for secret in (
+                "test-secret-api-key-value",
+                "partner-secret-key",
+                "child-secret-key",
+            ):
+                self.assertNotIn(secret, generated_json)
+
+    def test_additional_accounts_require_unique_names_and_keys(self) -> None:
+        for label, accounts in (
+            (
+                "duplicate name",
+                [
+                    {"name": "Partner", "api_key": "partner-secret-one"},
+                    {"name": "partner", "api_key": "partner-secret-two"},
+                ],
+            ),
+            (
+                "duplicate API key",
+                [
+                    {
+                        "name": "Partner",
+                        "api_key": "test-secret-api-key-value",
+                    }
+                ],
+            ),
+        ):
+            with self.subTest(label=label):
+                options = valid_options()
+                options["additional_accounts"] = accounts
+                with self.assertRaisesRegex(AddonConfigurationError, label):
+                    self.prepare(options)
+
     def test_prepare_only_entrypoint_redacts_secret_from_logs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -85,6 +85,34 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(config.reconcile.share_with_user_ids, (SHARED_USER_ID,))
         self.assertEqual(config.reconcile.shared_user_role, "editor")
 
+    def test_additional_accounts_load_keys_from_configured_secret_files(self) -> None:
+        partner_key_path = self.path.parent / "partner.key"
+        child_key_path = self.path.parent / "child.key"
+        partner_key_path.write_text("partner-secret-key\n", encoding="utf-8")
+        child_key_path.write_text("child-secret-key\n", encoding="utf-8")
+        value = valid_config()
+        value["immich"]["additionalAccounts"] = [
+            {"name": "Partner", "apiKeyFile": str(partner_key_path)},
+            {"name": "Child", "apiKeyFile": str(child_key_path)},
+        ]
+        self.write(value)
+
+        config = load_config(self.path)
+
+        self.assertEqual(
+            [
+                (account.name, account.api_key)
+                for account in config.immich.additional_accounts
+            ],
+            [
+                ("Partner", "partner-secret-key"),
+                ("Child", "child-secret-key"),
+            ],
+        )
+        serialized_config = self.path.read_text(encoding="utf-8")
+        self.assertNotIn("partner-secret-key", serialized_config)
+        self.assertNotIn("child-secret-key", serialized_config)
+
     def test_missing_album_sharing_options_preserve_legacy_defaults(self) -> None:
         value = valid_config()
         del value["albums"]["shareWithUserIds"]

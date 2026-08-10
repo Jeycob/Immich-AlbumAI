@@ -26,13 +26,13 @@ Do not build an automatic original-file deletion workflow from AlbumAI quality o
 
 ## API credentials and permissions
 
-- Create a dedicated Immich API key and grant only the permissions required by the selected mode.
+- Create a dedicated Immich API key for every configured account and grant each only the permissions required by the selected mode.
 - Planning needs server version/current-user, metadata-search, and owned-album read access.
 - `add-only` additionally needs album creation and album-asset addition.
 - `managed-sync` additionally needs album-asset removal. It does not need album deletion or asset mutation permissions.
 - While legacy `AI draft - ` managed albums remain, write modes also need `album.update` for their one-time naming migration. New albums are created with their final name.
-- When `albums.share_with_user_ids` is configured, write modes additionally need `albumUser.create`. AlbumAI does not need `albumUser.delete` or `albumUser.update` because sharing is never revoked and existing roles are never changed.
-- The Compose deployment reads the key from the Docker secret `immich_api_key`; keep `private/immich-api-key.txt` out of source control and restrict its filesystem ACL.
+- When `additional_accounts` or `albums.share_with_user_ids` is configured, the primary key additionally needs `albumUser.create`. Every contributor key needs permission to add its own assets to a shared album. AlbumAI does not need `albumUser.delete` or `albumUser.update` because sharing is never revoked and existing roles are never changed.
+- The Compose deployment reads the primary and additional keys from separate Docker secrets; keep every private key file out of source control and restrict its filesystem ACL.
 - The manual PowerShell scripts support an in-memory environment variable or a Windows DPAPI-protected key file. Environment variables can be inherited by child processes.
 - Never place a key in a command line, URL, image, log, screenshot, issue, or committed configuration.
 - Use HTTPS when the API crosses an untrusted network. Plain HTTP is appropriate only on a trusted private network.
@@ -40,11 +40,15 @@ Do not build an automatic original-file deletion workflow from AlbumAI quality o
 
 ## Shared-album access boundary
 
-The API key identifies the single Immich user whose library is scanned and planned. Albums created by AlbumAI remain owned by that user. Configured `albums.share_with_user_ids` recipients see the same shared album; AlbumAI does not impersonate them, scan their private libraries, or create separately owned private copies. The owner UUID must not also be configured as a recipient.
+The primary API key identifies the single Immich user who owns every managed album. Each `additional_accounts` key identifies another account scope that is scanned independently. AlbumAI shares the primary owner's album with those users as editors and uses each user's own key to add only that user's private assets. It does not impersonate users, and one key never grants access to another user's private library.
+
+The combined snapshot drops only byte-identical copies carrying the same non-empty Immich checksum. It does not use similarity or quality scores to hide edited or visually related assets.
+
+Configured `albums.share_with_user_ids` recipients see the same shared album, but their private libraries are not scanned unless they also supply a separate additional-account key. AlbumAI never creates separately owned copies for each user. The primary owner UUID must not also be configured as a recipient.
 
 Recipient reconciliation is add-only even in `managed-sync`. AlbumAI may add a missing configured recipient with the configured `viewer` or `editor` role, but it does not remove users when UUIDs disappear from configuration and does not overwrite roles already present in Immich. Revocation and role changes remain explicit actions in Immich. This avoids turning a configuration typo, stale UUID list, or failed rollback into an automatic access-removal event.
 
-Use `viewer` unless recipients need to contribute. An `editor` can add assets to the shared album; those assets are not recorded as AlbumAI-added membership and are therefore preserved by managed synchronization.
+Use `viewer` unless recipient-only shares need to contribute manually. Additional accounts always require editor access so their own key can add planned assets. If an existing managed album already lists a configured contributor as a viewer, AlbumAI blocks that merge until an operator changes the role to editor in Immich.
 
 Immich user UUIDs are stable access-control identifiers, not API secrets, but mappings between UUIDs, names, email addresses, albums, and household travel are sensitive. Do not publish the output of the UUID lookup command or include it in public diagnostics.
 
@@ -82,7 +86,7 @@ Do not run `docker compose down -v` unless destroying controller history, album 
 Keep runtime data outside the repository. These paths may reveal faces, names, filenames, timestamps, GPS-derived trips, home locations, server identity, stable asset IDs, and album membership:
 
 - `private/service.json`, `private/event-engine.json`, and `private/family-groups.json`;
-- `private/immich-api-key.txt`;
+- every primary or additional API-key file under `private/` or `/run/secrets`;
 - `/data/state.sqlite3` and its SQLite side files;
 - `/data/current/asset-snapshot.json`;
 - `/data/service-runs/`, including trip reports, plans, diagnostics, and journals;

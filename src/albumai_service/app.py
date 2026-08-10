@@ -33,12 +33,14 @@ from .scanner import (
     LAST_FULL_SCAN_KEY,
     SCANNER_PENDING_PLANNING_KEY,
     AssetScanner,
+    ServerIdentity,
+    export_combined_snapshot,
 )
 from .scheduler import DebounceWindow, parse_utc, utc_now
 from .state import AssetStateStore
 
 
-SERVICE_VERSION = "0.3.0"
+SERVICE_VERSION = "0.4.0"
 RECONCILE_WORK_KEY = "service.reconcile-work"
 SCHEDULER_STATE_KEY = "scheduler.debounce"
 LAST_RECONCILIATION_KEY = "service.last-reconciliation-at"
@@ -120,12 +122,21 @@ def _log(event: str, **values: Any) -> None:
 
 def _configuration_digest(config: ServiceConfig, repository_root: Path) -> str:
     digest = hashlib.sha256()
+    immich = getattr(config, "immich", None)
+    additional_accounts = getattr(immich, "additional_accounts", ())
     digest.update(f"service:{SERVICE_VERSION}\n".encode("utf-8"))
     digest.update(
         json.dumps(
             {
                 "reconcile": asdict(config.reconcile),
                 "includeCurrentMonth": config.include_current_month,
+                "immichAccounts": [
+                    "primary",
+                    *[
+                        account.name
+                        for account in additional_accounts
+                    ],
+                ],
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -180,6 +191,37 @@ class AlbumAiService:
                 seconds=config.scheduler.incremental_overlap_seconds
             ),
         )
+        additional_clients = tuple(
+            ImmichClient(
+                config.immich.api_url,
+                account.api_key,
+                timeout_seconds=config.immich.request_timeout_seconds,
+                page_size=config.immich.page_size,
+                page_delay_seconds=config.immich.page_delay_seconds,
+            )
+            for account in config.immich.additional_accounts
+        )
+        self.account_names = (
+            "Primary",
+            *(account.name for account in config.immich.additional_accounts),
+        )
+        self.clients = (self.client, *additional_clients)
+        self.scanners = (
+            self.scanner,
+            *(
+                AssetScanner(
+                    client,
+                    self.asset_state,
+                    self.controller_state,
+                    overlap=timedelta(
+                        seconds=config.scheduler.incremental_overlap_seconds
+                    ),
+                )
+                for client in additional_clients
+            ),
+        )
+        self.account_identities: tuple[ServerIdentity, ...] = ()
+        self.additional_album_users: tuple[dict[str, str], ...] = ()
         self.pipeline = PlanningPipeline(
             find_script_path=self.repository_root / "scripts" / "Find-ImmichTrips.ps1",
             plan_script_path=self.repository_root
@@ -198,6 +240,51 @@ class AlbumAiService:
             phase_event_callback=self._planning_phase_event,
         )
         self.configuration_digest = _configuration_digest(config, self.repository_root)
+
+    def _validate_accounts(self) -> tuple[ServerIdentity, ...]:
+        identities: list[ServerIdentity] = []
+        seen_fingerprints: set[str] = set()
+        seen_user_ids: set[str] = set()
+        for name, scanner in zip(self.account_names, self.scanners, strict=True):
+            identity = scanner.validate_server()
+            if identity.fingerprint in seen_fingerprints or identity.user_id in seen_user_ids:
+                raise RuntimeError(
+                    f"Immich account {name!r} authenticates as a user that is "
+                    "already configured"
+                )
+            if identities and (
+                identity.normalized_api_url != identities[0].normalized_api_url
+            ):
+                raise RuntimeError("All Immich accounts must use the same server")
+            seen_fingerprints.add(identity.fingerprint)
+            seen_user_ids.add(identity.user_id)
+            identities.append(identity)
+
+        self.account_identities = tuple(identities)
+        self.additional_album_users = tuple(
+            {"userId": identity.user_id, "role": "editor"}
+            for identity in self.account_identities[1:]
+        )
+        return self.account_identities
+
+    def _scanner_servers(self, primary_server: str) -> tuple[str, ...]:
+        identities = getattr(self, "account_identities", ())
+        if not identities:
+            return (primary_server,)
+        return tuple(identity.fingerprint for identity in identities)
+
+    def _asset_client_map(self) -> dict[str, ImmichClient]:
+        identities = getattr(self, "account_identities", ())
+        clients = getattr(self, "clients", (self.client,))
+        result: dict[str, ImmichClient] = {}
+        for identity, client in zip(identities, clients, strict=True):
+            for record in self.asset_state.list_assets(identity.fingerprint):
+                previous = result.setdefault(record.asset_id, client)
+                if previous is not client:
+                    raise RuntimeError(
+                        f"Immich asset ID {record.asset_id} belongs to multiple accounts"
+                    )
+        return result
 
     def _planning_phase_event(self, event: str, fields: dict[str, Any]) -> None:
         phase = str(fields.get("phase") or "")
@@ -277,21 +364,25 @@ class AlbumAiService:
     ) -> bool:
         """Durably enqueue a scanner change before acknowledging its signal."""
 
-        if (
-            self.controller_state.get_value(
-                server, SCANNER_PENDING_PLANNING_KEY
+        pending_servers = tuple(
+            candidate
+            for candidate in self._scanner_servers(server)
+            if self.controller_state.get_value(
+                candidate, SCANNER_PENDING_PLANNING_KEY
             )
-            != "1"
-        ):
+            == "1"
+        )
+        if not pending_servers:
             return False
         debounce.trigger(now)
         self._save_debounce(server, debounce)
         # This acknowledgement deliberately follows the durable debounce
         # write. A crash between the writes causes a harmless retrigger after
         # restart instead of losing a metadata change.
-        self.controller_state.set_value(
-            server, SCANNER_PENDING_PLANNING_KEY, "0"
-        )
+        for pending_server in pending_servers:
+            self.controller_state.set_value(
+                pending_server, SCANNER_PENDING_PLANNING_KEY, "0"
+            )
         return True
 
     def _supersede_reconciliation_if_planning_pending(
@@ -411,9 +502,23 @@ class AlbumAiService:
     def _run_planning(
         self, server: str
     ) -> tuple[list[LogicalPlanRecord], list[LogicalPlanRecord], str]:
-        snapshot = self.scanner.export_snapshot(
-            self.current_directory / "asset-snapshot.json"
-        )
+        identities = getattr(self, "account_identities", ())
+        if len(identities) > 1:
+            snapshot = export_combined_snapshot(
+                self.asset_state,
+                self.current_directory / "asset-snapshot.json",
+                identities,
+            )
+            _log(
+                "household-snapshot-ready",
+                accountCount=snapshot.account_count,
+                assetCount=snapshot.asset_count,
+                exactDuplicatesRemoved=snapshot.deduplicated_count,
+            )
+        else:
+            snapshot = self.scanner.export_snapshot(
+                self.current_directory / "asset-snapshot.json"
+            )
         pipeline_result = self.pipeline.run(snapshot.path)
         parsed_plans = plans_from_json(list(pipeline_result.plans))
         previous_reconciled = self.controller_state.list_reconciled_plans(
@@ -544,6 +649,17 @@ class AlbumAiService:
             self.controller_state,
             server,
             self.config.reconcile,
+            additional_album_users=getattr(
+                self, "additional_album_users", ()
+            ),
+            asset_clients=(
+                self._asset_client_map()
+                if getattr(self, "account_identities", ())
+                else None
+            ),
+            addition_client_order=getattr(
+                self, "clients", (self.client,)
+            ),
         )
 
         # Phase 1 is destination-first. Every current album is created/resolved
@@ -592,7 +708,10 @@ class AlbumAiService:
         # pass is deliberately not gated by the one-time name migration.
         if (
             mode != "disabled"
-            and self.config.reconcile.share_with_user_ids
+            and (
+                self.config.reconcile.share_with_user_ids
+                or getattr(self, "additional_album_users", ())
+            )
         ):
             for historical in historical_plans:
                 result = reconciler.reconcile_existing_sharing(historical)
@@ -1114,7 +1233,8 @@ class AlbumAiService:
         return retry_at
 
     def run(self) -> int:
-        identity = self.scanner.validate_server()
+        identities = self._validate_accounts()
+        identity = identities[0]
         server = identity.fingerprint
         debounce = self._load_debounce(server)
         startup_now = utc_now()
@@ -1160,12 +1280,14 @@ class AlbumAiService:
             serverVersion=identity.version,
             serverFingerprint=server,
             serviceVersion=SERVICE_VERSION,
+            accountCount=len(identities),
         )
         _log(
             "service-started",
             version=SERVICE_VERSION,
             serverVersion=identity.version,
             albumMode=self.config.reconcile.mode,
+            accountCount=len(identities),
         )
 
         while not self.stop_event.is_set():
@@ -1195,24 +1317,113 @@ class AlbumAiService:
             if now >= next_poll:
                 scan_started = time.monotonic()
                 try:
-                    full = self._full_scan_due(server, now)
-                    scan_type = "full" if full else "incremental"
+                    scan_modes = tuple(
+                        "full"
+                        if self._full_scan_due(account.fingerprint, now)
+                        else "incremental"
+                        for account in identities
+                    )
+                    scan_type = (
+                        scan_modes[0]
+                        if len(set(scan_modes)) == 1
+                        else "mixed"
+                    )
                     self.health.update(status="scanning", scanType=scan_type)
-                    _log("metadata-scan-started", scanType=scan_type)
-                    result = self.scanner.scan(full=full, now=now)
+                    _log(
+                        "metadata-scan-started",
+                        scanType=scan_type,
+                        accountCount=len(identities),
+                    )
+                    account_results = []
+                    for account_name, scanner, account_identity, mode in zip(
+                        self.account_names,
+                        self.scanners,
+                        identities,
+                        scan_modes,
+                        strict=True,
+                    ):
+                        account_started = time.monotonic()
+                        _log(
+                            "metadata-account-scan-started",
+                            account=account_name,
+                            scanType=mode,
+                        )
+                        account_result = scanner.scan(
+                            full=(mode == "full"), now=now
+                        )
+                        if (
+                            account_result.identity.fingerprint
+                            != account_identity.fingerprint
+                        ):
+                            raise RuntimeError(
+                                f"Immich identity changed while scanning account "
+                                f"{account_name!r}"
+                            )
+                        account_results.append(account_result)
+                        _log(
+                            "metadata-account-scan-complete",
+                            account=account_name,
+                            scanType=(
+                                "full"
+                                if account_result.full_scan
+                                else "incremental"
+                            ),
+                            scanned=account_result.scanned_count,
+                            owned=account_result.owner_asset_count,
+                            active=account_result.active_asset_count,
+                            membershipChanges=(
+                                account_result.membership_changed_count
+                            ),
+                            previewChanges=(
+                                account_result.preview_changed_count
+                            ),
+                            hardRemovals=len(
+                                account_result.hard_removed_asset_ids
+                            ),
+                            planningRequired=(
+                                account_result.requires_planning
+                            ),
+                            elapsedSeconds=round(
+                                time.monotonic() - account_started, 3
+                            ),
+                        )
+
+                    planning_required = any(
+                        result.requires_planning
+                        for result in account_results
+                    )
+                    active_asset_count = sum(
+                        result.active_asset_count
+                        for result in account_results
+                    )
                     _log(
                         "metadata-scan-complete",
-                        scanType="full" if result.full_scan else "incremental",
-                        scanned=result.scanned_count,
-                        owned=result.owner_asset_count,
-                        active=result.active_asset_count,
-                        membershipChanges=result.membership_changed_count,
-                        previewChanges=result.preview_changed_count,
-                        hardRemovals=len(result.hard_removed_asset_ids),
-                        planningRequired=result.requires_planning,
+                        scanType=scan_type,
+                        accountCount=len(account_results),
+                        scanned=sum(
+                            result.scanned_count for result in account_results
+                        ),
+                        owned=sum(
+                            result.owner_asset_count
+                            for result in account_results
+                        ),
+                        active=active_asset_count,
+                        membershipChanges=sum(
+                            result.membership_changed_count
+                            for result in account_results
+                        ),
+                        previewChanges=sum(
+                            result.preview_changed_count
+                            for result in account_results
+                        ),
+                        hardRemovals=sum(
+                            len(result.hard_removed_asset_ids)
+                            for result in account_results
+                        ),
+                        planningRequired=planning_required,
                         elapsedSeconds=round(time.monotonic() - scan_started, 3),
                     )
-                    if result.requires_planning:
+                    if planning_required:
                         if not self._consume_scanner_planning_request(
                             server, debounce, now
                         ):
@@ -1227,7 +1438,7 @@ class AlbumAiService:
                     self.health.update(
                         status="debouncing" if debounce.pending else "idle",
                         lastSuccessfulScan=_timestamp(scan_completed),
-                        activeAssetCount=result.active_asset_count,
+                        activeAssetCount=active_asset_count,
                         pendingPlanning=debounce.pending,
                         lastError=None,
                     )

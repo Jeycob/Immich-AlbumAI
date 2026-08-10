@@ -3,6 +3,7 @@
   "immich": {
     "apiUrl": "http://immich.example.test:2283/api",
     "apiKeyFile": "/run/secrets/immich_api_key",
+    "additionalAccounts": [],
     "pageSize": 1000,
     "pageDelayMilliseconds": 250,
     "requestTimeoutSeconds": 120

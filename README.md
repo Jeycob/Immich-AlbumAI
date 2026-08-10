@@ -1,6 +1,6 @@
 # Immich AlbumAI
 
-Immich AlbumAI quietly watches your Immich library and turns photo metadata into useful albums. It can recognize longer trips, road trips, short day trips, and ordinary family months by looking at dates, GPS locations, and people already recognized by Immich.
+Immich AlbumAI quietly watches one or more users' libraries on the same Immich server and turns photo metadata into useful shared albums. It can recognize longer trips, road trips, short day trips, and ordinary family months by looking at dates, GPS locations, and people already recognized by Immich.
 
 Trip albums always contain the complete set of photos selected for that trip. Optional quality scoring is only for future cover, highlight, and memory suggestions; it never removes photos from an album.
 
@@ -11,7 +11,8 @@ AlbumAI starts in preview-only mode and never deletes original photos, videos, f
 - notices new photos and later changes to dates, GPS locations, or recognized people;
 - groups photos into trip and monthly-family plans;
 - creates and updates managed Immich albums when you allow it;
-- can share those same managed albums with other Immich users;
+- can combine several users' private assets into one shared household album;
+- can also share managed albums with view-only recipients whose libraries are not scanned;
 - keeps user-added album photos untouched;
 - runs periodically in the background with conservative resource settings;
 - writes clear activity and error messages to its log.
@@ -31,7 +32,7 @@ AlbumAI itself does not need a GPU or a separate AI server. If you use Immich Re
 
 ## Home Assistant quick start
 
-You need Home Assistant OS on an `amd64` machine, Immich v3 reachable from that machine, and an Immich API key.
+You need Home Assistant OS on an `amd64` machine, Immich v3 reachable from that machine, and an Immich API key for the primary account. Each additional private library you want to include needs its own user API key.
 
 1. In Home Assistant, open **Settings > Apps > App store**.
 2. Open **Repositories** and add:
@@ -43,7 +44,8 @@ You need Home Assistant OS on an `amd64` machine, Immich v3 reachable from that 
 3. Install **Immich AlbumAI**.
 4. In its **Configuration** tab, enter:
    - the Immich address, including `/api`, for example `http://192.168.1.20:2283/api`;
-   - an Immich API key with only the permissions needed for your chosen mode;
+   - the primary account's Immich API key with only the permissions needed for your chosen mode;
+   - optional named entries under `additional_accounts`, each with that user's own API key;
    - your home country and any extra home cities;
    - family names exactly as they appear under **People** in Immich.
 5. Leave `albums.mode` set to `dry-run`, save, and start the app.
@@ -51,7 +53,7 @@ You need Home Assistant OS on an `amd64` machine, Immich v3 reachable from that 
 
 Review the proposed work before enabling changes. Once the plans look correct, switch to `add-only`. Use `managed-sync` only after you understand its removal rules and have backed up the app state.
 
-To make every managed album visible to other Immich users, add their Immich UUIDs to `albums.share_with_user_ids` (but do not add the API-key owner's own UUID). The default `albums.shared_user_role` is `viewer`; choose `editor` only when recipients should be able to add their own photos. Write-enabled modes need the Immich `albumUser.create` API permission when recipients are configured.
+The primary account owns every managed album. A user configured under `additional_accounts` is automatically shared into the same album as an editor, then contributes assets from their own private library with their own API key. This creates one combined household album instead of separate copies. Use `albums.share_with_user_ids` only for extra recipients whose private libraries should not be scanned.
 
 The app stores its scan history and ownership records in its private `/data` directory. Include the app in Home Assistant backups, especially before enabling `managed-sync`.
 
@@ -73,11 +75,31 @@ In every mode:
 - photos that you manually add to an album are preserved;
 - quality scores never decide which photos belong to a trip album.
 
-Do not run two write-enabled AlbumAI controllers against the same Immich user. During a migration, keep both in `dry-run`, stop the old controller, and only then enable writes on the new one.
+Do not run two write-enabled AlbumAI controllers against the same primary or contributor accounts. During a migration, keep both in `dry-run`, stop the old controller, and only then enable writes on the new one.
 
-## Sharing albums with other Immich users
+## Merged household albums and sharing
 
-One API key owns and plans one Immich user's library. AlbumAI can share each managed album with multiple recipients, so everyone sees the same album rather than separate copies:
+The account in `immich.api_key` is the primary account and owns every managed album. Add another account only when its private library should take part in the same trip and monthly plans:
+
+```yaml
+immich:
+  api_key: <primary account API key>
+additional_accounts:
+  - name: Laura
+    api_key: <Laura's API key>
+  - name: Jakub
+    api_key: <Jakub's API key>
+```
+
+AlbumAI scans each configured account separately, builds one combined plan, shares the primary account's album with every contributor as an editor, and uses each contributor's own key to add that user's private assets. The result is one shared album visible to all contributors, not one copy per user. Every account must belong to the same Immich server and must have a distinct API key.
+
+Only exact duplicates with the same Immich checksum are collapsed when account snapshots are combined. The first configured copy is kept. Edited photos, recompressed exports, and merely similar shots remain separate assets, so this is not quality filtering.
+
+If a contributor is already attached to an existing managed album as a viewer, change that user's role to **Editor** in Immich. AlbumAI deliberately does not change existing roles automatically and will not merge that user's assets into the album until the role is sufficient.
+
+API keys are written to separate protected runtime files. They are not included in generated service configuration summaries or application logs.
+
+You can still share every managed album with people whose libraries should not contribute. Add those users' Immich UUIDs under `albums.share_with_user_ids`:
 
 ```yaml
 albums:
@@ -86,11 +108,11 @@ albums:
   shared_user_role: viewer
 ```
 
-Sharing is deliberately add-only. AlbumAI adds a configured recipient when needed, but removing a UUID from the configuration does not revoke existing access, and AlbumAI does not change an existing recipient's role. Use Immich itself for revocation or role changes.
+This recipient-only sharing is deliberately add-only. AlbumAI adds a configured recipient when needed, but removing a UUID from the configuration does not revoke existing access, and AlbumAI does not change an existing recipient's role. Use Immich itself for revocation or role changes.
 
 Do not include the API-key owner's UUID in `share_with_user_ids`; the owner already has access. The advanced Docker JSON configuration uses the equivalent camel-case keys `shareWithUserIds` and `sharedUserRole`.
 
-`viewer` is the safest default. An `editor` can add photos to the shared album; AlbumAI treats those additions as user-added and preserves them. A recipient does not receive a private owned copy, and their personal library is not scanned or merged into the plan. See the [app guide](immich_albumai/DOCS.md#sharing-managed-albums) for the UUID lookup command and full permission details.
+`viewer` is the safest default for a recipient-only share. An `editor` can add photos manually; AlbumAI treats those additions as user-added and preserves them. Adding a UUID here does not scan that person's library—use `additional_accounts` for that. See the [app guide](immich_albumai/DOCS.md#merged-household-albums) for setup and permission details.
 
 ## How album planning works
 
@@ -120,7 +142,32 @@ Set-Content -LiteralPath .\private\immich-api-key.txt -Value $apiKey -NoNewline
 Remove-Variable apiKey
 ```
 
-Edit the three JSON files for your Immich address, home locations, and family names. Keep `albums.mode` as `dry-run`, then start the controller:
+Edit the three JSON files for your Immich address, home locations, and family names. Keep `albums.mode` as `dry-run`. For each additional account, create another Docker secret, mount it under `/run/secrets`, and add its label and file path to `immich.additionalAccounts`:
+
+```json
+"additionalAccounts": [
+  {
+    "name": "Laura",
+    "apiKeyFile": "/run/secrets/immich_api_key_laura"
+  }
+]
+```
+
+For example, add the matching secret to `compose.example.yaml` and keep its source file private:
+
+```yaml
+services:
+  albumai-controller:
+    secrets:
+      - immich_api_key
+      - immich_api_key_laura
+
+secrets:
+  immich_api_key_laura:
+    file: ./private/immich-api-key-laura.txt
+```
+
+Then start the controller:
 
 ```powershell
 docker compose -f .\compose.example.yaml up -d --build
@@ -141,13 +188,14 @@ See the [quality curation contract](docs/curation-contract.md) for details.
 
 AlbumAI works with sensitive metadata such as filenames, dates, locations, and recognized people. Protect the API key, controller data directory, Home Assistant backups, reports, and any downloaded previews as carefully as the original photo library.
 
-Use the least-privileged Immich API key for the selected safety mode. Album deletion and original-asset mutation permissions are not required.
+Use least-privileged Immich API keys for the selected safety mode. Album deletion and original-asset mutation permissions are not required.
 
 ## Current limits
 
 - The Home Assistant app currently supports `amd64` only.
 - The app expects Immich v3 and an API URL ending in `/api`.
-- One configured API key scans one owner's library; configured recipients receive the same shared albums, not separately owned private copies.
+- One primary account owns the managed albums; every additional private library requires a distinct API key for a user on the same Immich server.
+- A contributor already shared as a viewer must be changed to editor in Immich before that user's assets can be merged.
 - The optional quality curator is a separate local workflow.
 - AlbumAI cannot recover originals; keep an independent backup of both Immich media and its database.
 

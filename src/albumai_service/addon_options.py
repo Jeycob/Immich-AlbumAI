@@ -18,11 +18,19 @@ class AddonConfigurationError(ValueError):
 
 
 @dataclass(frozen=True)
+class PreparedImmichAccount:
+    name: str
+    api_key: str
+    api_key_path: Path
+
+
+@dataclass(frozen=True)
 class PreparedAddonConfig:
     service_config: dict[str, Any]
     event_config: dict[str, Any]
     family_groups: dict[str, list[str]]
     api_key: str
+    additional_accounts: tuple[PreparedImmichAccount, ...]
     nice_level: int
     ionice_idle: bool
     summary: dict[str, Any]
@@ -30,6 +38,7 @@ class PreparedAddonConfig:
 
 ROOT_KEYS = {
     "immich",
+    "additional_accounts",
     "scheduler",
     "albums",
     "planning",
@@ -215,6 +224,51 @@ def _canonical_uuid_list(value: Any, label: str) -> list[str]:
     return result
 
 
+def _additional_immich_accounts(
+    value: Any, runtime_directory: Path, primary_api_key: str
+) -> tuple[PreparedImmichAccount, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise AddonConfigurationError("additional_accounts must be a list")
+
+    result: list[PreparedImmichAccount] = []
+    names: set[str] = set()
+    keys = {primary_api_key}
+    for index, raw_account in enumerate(value):
+        label = f"additional_accounts[{index}]"
+        if not isinstance(raw_account, dict):
+            raise AddonConfigurationError(f"{label} must be an object")
+        account = dict(raw_account)
+        _reject_unknown(account, {"name", "api_key"}, label)
+        name = _clean_text(account.get("name"), f"{label}.name")
+        if len(name) > 100:
+            raise AddonConfigurationError(f"{label}.name is too long")
+        name_identity = name.casefold()
+        if name_identity in names:
+            raise AddonConfigurationError(
+                "additional_accounts contains a duplicate name"
+            )
+        names.add(name_identity)
+
+        api_key = _clean_text(account.get("api_key"), f"{label}.api_key")
+        if len(api_key) < 8:
+            raise AddonConfigurationError(f"{label}.api_key is too short")
+        if api_key in keys:
+            raise AddonConfigurationError(
+                "additional_accounts contains a duplicate API key"
+            )
+        keys.add(api_key)
+        result.append(
+            PreparedImmichAccount(
+                name=name,
+                api_key=api_key,
+                api_key_path=runtime_directory / f"immich_api_key_{index + 1}",
+            )
+        )
+    return tuple(result)
+
+
 def _normalize_api_url(value: Any) -> str:
     raw = _clean_text(value, "immich.api_url")
     try:
@@ -334,6 +388,9 @@ def prepare_config(
     api_key = _clean_text(immich.get("api_key"), "immich.api_key")
     if len(api_key) < 8:
         raise AddonConfigurationError("immich.api_key is too short")
+    additional_accounts = _additional_immich_accounts(
+        options.get("additional_accounts"), runtime_directory, api_key
+    )
 
     page_size = _integer(
         immich.get("page_size"),
@@ -587,6 +644,13 @@ def prepare_config(
         "immich": {
             "apiUrl": api_url,
             "apiKeyFile": secret_path.as_posix(),
+            "additionalAccounts": [
+                {
+                    "name": account.name,
+                    "apiKeyFile": account.api_key_path.as_posix(),
+                }
+                for account in additional_accounts
+            ],
             "pageSize": page_size,
             "pageDelayMilliseconds": page_delay,
             "requestTimeoutSeconds": request_timeout,
@@ -637,12 +701,14 @@ def prepare_config(
         "planningWorkers": planning_workers,
         "sharedUserCount": len(share_with_user_ids),
         "sharedUserRole": shared_user_role,
+        "immichAccountCount": 1 + len(additional_accounts),
     }
     return PreparedAddonConfig(
         service_config=service_config,
         event_config=event_config,
         family_groups=groups,
         api_key=api_key,
+        additional_accounts=additional_accounts,
         nice_level=nice_level,
         ionice_idle=ionice_idle,
         summary=summary,
@@ -694,6 +760,8 @@ def write_runtime_files(
         "family": runtime_directory / "family-groups.json",
         "secret": runtime_directory / "immich_api_key",
     }
+    for index, account in enumerate(prepared.additional_accounts, start=1):
+        files[f"secret_{index}"] = account.api_key_path
     payloads = {
         "service": prepared.service_config,
         "event": prepared.event_config,
@@ -717,6 +785,14 @@ def write_runtime_files(
         owner_uid=owner_uid,
         owner_gid=owner_gid,
     )
+    for index, account in enumerate(prepared.additional_accounts, start=1):
+        _atomic_write(
+            files[f"secret_{index}"],
+            (account.api_key + "\n").encode("utf-8"),
+            mode=stat.S_IRUSR,
+            owner_uid=owner_uid,
+            owner_gid=owner_gid,
+        )
     return files
 
 
